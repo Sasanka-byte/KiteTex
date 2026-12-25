@@ -1,0 +1,2330 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Five Kites — Interactive Meadow</title>
+    <meta name="description" content="A lush 24-bit pixel art outdoor scene where five illustrated kids fly matching colorful kites with autonomous wandering, wind physics, and drag-and-follow interactivity." />
+    <meta property="og:title" content="Five Kites — Interactive Meadow" />
+    <meta property="og:description" content="A lush 24-bit pixel art outdoor scene where five illustrated kids fly matching colorful kites with autonomous wandering, wind physics, and drag-and-follow interactivity." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fcUp/5SqOwVK7EXe0bc2Fcu0Nu+M0kzsPxts+Oj0Z24='; style-src 'sha256-pkHAllw+QevYY2V2rkbr8lRCo8I9aXjqTufHieaLx2E='; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        background: #2f7fd9;
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      /* Full-viewport display canvas scaled with razor-sharp nearest-neighbor pixels */
+      #meadow {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        touch-action: none;
+        image-rendering: -moz-crisp-edges;
+        image-rendering: crisp-edges;
+        image-rendering: pixelated;
+        cursor: default;
+      }
+
+      #meadow.is-hovering {
+        cursor: grab;
+      }
+
+      #meadow.is-dragging {
+        cursor: grabbing;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="meadow" aria-label="Interactive 24-bit pixel art meadow with five kids flying colorful kites"></canvas>
+
+    <script>
+      (() => {
+        "use strict";
+
+        // -------------------------------------------------------------------
+        // 1. Display Canvas, 24-Bit Virtual Pixel Buffer & State
+        // -------------------------------------------------------------------
+        const displayCanvas = document.getElementById("meadow");
+        if (!displayCanvas || !displayCanvas.getContext) return;
+        const displayCtx = displayCanvas.getContext("2d", { alpha: false });
+
+        // True-color 24-bit virtual pixel buffer scaled via nearest-neighbor blit
+        const bufCanvas = document.createElement("canvas");
+        const ctx = bufCanvas.getContext("2d");
+
+        // Cached static layers (recomputed only on resize for smooth 60fps)
+        const skyCanvas = document.createElement("canvas");
+        const skyCtx = skyCanvas.getContext("2d");
+        const hillsCanvas = document.createElement("canvas");
+        const hillsCtx = hillsCanvas.getContext("2d");
+        if (!displayCtx || !ctx || !skyCtx || !hillsCtx) return;
+
+        const reducedMotionQuery = window.matchMedia
+          ? window.matchMedia("(prefers-reduced-motion: reduce)")
+          : { matches: false };
+
+        let screenW = window.innerWidth;
+        let screenH = window.innerHeight;
+        let pixelSize = 2;
+        let vw = 640; // Higher virtual density for crisp 24-bit HD pixel art
+        let vh = 360;
+        let spriteScale = 1; // Adapts gracefully on narrow mobile screens
+
+        let simTime = 0;
+        let lastFrameTime = performance.now();
+
+        // Hint state (embedded 5x7 bitmap text with Bayer dissolve after first drag)
+        let hasDraggedOnce = false;
+        let hintFade = 1;
+
+        // Pointer drag/hover state (virtual pixel coordinates)
+        let activeDragPair = null;
+        let hoveredPair = null;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+        let pointerVX = 0;
+        let pointerVY = 0;
+        let lastDragSampleX = 0;
+        let lastDragSampleY = 0;
+        let dragVelocityX = 0;
+        let dragVelocityY = 0;
+
+        // -------------------------------------------------------------------
+        // 2. Color Utilities, Ordered Dither Matrix & Pixel Primitives
+        // -------------------------------------------------------------------
+        const BAYER4 = Object.freeze([
+          Object.freeze([0, 8, 2, 10]),
+          Object.freeze([12, 4, 14, 6]),
+          Object.freeze([3, 11, 1, 9]),
+          Object.freeze([15, 7, 13, 5]),
+        ]);
+
+        const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+        const lerp = (a, b, t) => a + (b - a) * t;
+        const damp = (current, target, lambda, dt) =>
+          lerp(current, target, 1 - Math.exp(-lambda * dt));
+        const rand = (min, max) => min + Math.random() * (max - min);
+
+        function hexToRgb(hex) {
+          const clean = hex.replace("#", "");
+          return [
+            parseInt(clean.slice(0, 2), 16),
+            parseInt(clean.slice(2, 4), 16),
+            parseInt(clean.slice(4, 6), 16),
+          ];
+        }
+
+        function mixRgb(a, b, t) {
+          const ct = clamp(t, 0, 1);
+          return [
+            Math.round(a[0] + (b[0] - a[0]) * ct),
+            Math.round(a[1] + (b[1] - a[1]) * ct),
+            Math.round(a[2] + (b[2] - a[2]) * ct),
+          ];
+        }
+
+        function px(x, y, color) {
+          ctx.fillStyle = color;
+          ctx.fillRect(Math.round(x), Math.round(y), 1, 1);
+        }
+
+        function rect(x, y, w, h, color) {
+          ctx.fillStyle = color;
+          ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+        }
+
+        // Crisp integer Bresenham line rasterizer (zero blurry anti-aliasing)
+        function drawPixelLine(x0, y0, x1, y1, color, skipOddChecker) {
+          let ix0 = Math.round(x0);
+          let iy0 = Math.round(y0);
+          const ix1 = Math.round(x1);
+          const iy1 = Math.round(y1);
+          const dx = Math.abs(ix1 - ix0);
+          const dy = Math.abs(iy1 - iy0);
+          const sx = ix0 < ix1 ? 1 : -1;
+          const sy = iy0 < iy1 ? 1 : -1;
+          let err = dx - dy;
+
+          ctx.fillStyle = color;
+          while (true) {
+            if (!skipOddChecker || ((ix0 + iy0) & 1) === 0) {
+              ctx.fillRect(ix0, iy0, 1, 1);
+            }
+            if (ix0 === ix1 && iy0 === iy1) break;
+            const e2 = err * 2;
+            if (e2 > -dy) {
+              err -= dy;
+              ix0 += sx;
+            }
+            if (e2 < dx) {
+              err += dx;
+              iy0 += sy;
+            }
+          }
+        }
+
+        function fillPixelEllipse(cx, cy, rx, ry, color, ditherChecker) {
+          const icx = Math.round(cx);
+          const icy = Math.round(cy);
+          const irx = Math.ceil(rx);
+          const iry = Math.ceil(ry);
+          ctx.fillStyle = color;
+          for (let y = -iry; y <= iry; y++) {
+            for (let x = -irx; x <= irx; x++) {
+              const nx = x / Math.max(rx, 0.5);
+              const ny = y / Math.max(ry, 0.5);
+              if (nx * nx + ny * ny <= 1) {
+                const pxX = icx + x;
+                const pxY = icy + y;
+                if (!ditherChecker || ((pxX + pxY) & 1) === 0) {
+                  ctx.fillRect(pxX, pxY, 1, 1);
+                }
+              }
+            }
+          }
+        }
+
+        function fillPixelCircle(cx, cy, r, color) {
+          fillPixelEllipse(cx, cy, r, r, color, false);
+        }
+
+        // Smooth rightward wind oscillation with subtle gusts
+        function getWind(t) {
+          const motionFactor = reducedMotionQuery.matches ? 0.38 : 1;
+          const base = 0.62 + 0.34 * Math.sin(t * 0.52) + 0.16 * Math.sin(t * 1.37 + 0.9);
+          return base * motionFactor;
+        }
+
+        // -------------------------------------------------------------------
+        // 3. Embedded 5x7 Bitmap Font for Crisp 24-Bit Pixel Hint
+        // -------------------------------------------------------------------
+        const BITMAP_FONT = Object.freeze({
+          A: Object.freeze(["01110", "10001", "10001", "11111", "10001", "10001", "10001"]),
+          B: Object.freeze(["11110", "10001", "10001", "11110", "10001", "10001", "11110"]),
+          D: Object.freeze(["11110", "10001", "10001", "10001", "10001", "10001", "11110"]),
+          E: Object.freeze(["11111", "10000", "10000", "11110", "10000", "10000", "11111"]),
+          G: Object.freeze(["01111", "10000", "10000", "10111", "10001", "10001", "01110"]),
+          H: Object.freeze(["10001", "10001", "10001", "11111", "10001", "10001", "10001"]),
+          I: Object.freeze(["111", "010", "010", "010", "010", "010", "111"]),
+          J: Object.freeze(["00111", "00010", "00010", "00010", "10010", "10010", "01100"]),
+          K: Object.freeze(["10001", "10010", "10100", "11000", "10100", "10010", "10001"]),
+          M: Object.freeze(["10001", "11011", "10101", "10101", "10001", "10001", "10001"]),
+          N: Object.freeze(["10001", "11001", "10101", "10011", "10001", "10001", "10001"]),
+          P: Object.freeze(["11110", "10001", "10001", "11110", "10000", "10000", "10000"]),
+          R: Object.freeze(["11110", "10001", "10001", "11110", "10100", "10010", "10001"]),
+          S: Object.freeze(["01111", "10000", "10000", "01110", "00001", "00001", "11110"]),
+          T: Object.freeze(["11111", "00100", "00100", "00100", "00100", "00100", "00100"]),
+          Y: Object.freeze(["10001", "10001", "01010", "00100", "00100", "00100", "00100"]),
+          0: Object.freeze(["01110", "10011", "10101", "10101", "11001", "10001", "01110"]),
+          1: Object.freeze(["010", "110", "010", "010", "010", "010", "111"]),
+          2: Object.freeze(["01110", "10001", "00001", "00110", "01000", "10000", "11111"]),
+          3: Object.freeze(["11110", "00001", "00001", "01110", "00001", "00001", "11110"]),
+          4: Object.freeze(["00010", "00110", "01010", "10010", "11111", "00010", "00010"]),
+          5: Object.freeze(["11111", "10000", "11110", "00001", "00001", "10001", "01110"]),
+          6: Object.freeze(["01110", "10000", "10000", "11110", "10001", "10001", "01110"]),
+          7: Object.freeze(["11111", "00001", "00010", "00100", "01000", "01000", "01000"]),
+          8: Object.freeze(["01110", "10001", "10001", "01110", "10001", "10001", "01110"]),
+          9: Object.freeze(["01110", "10001", "10001", "01111", "00001", "00001", "01110"]),
+          ":": Object.freeze(["0", "1", "1", "0", "1", "1", "0"]),
+          "!": Object.freeze(["1", "1", "1", "1", "1", "0", "1"]),
+          " ": Object.freeze(["00", "00", "00", "00", "00", "00", "00"]),
+        });
+
+        function bakeBitmapText(targetCanvas, text, fillColor, shadowColor) {
+          const tCtx = targetCanvas.getContext("2d");
+          if (!tCtx) return;
+          let totalW = 0;
+          for (let i = 0; i < text.length; i++) {
+            const g = BITMAP_FONT[text[i]];
+            if (g) totalW += g[0].length + (i < text.length - 1 ? 1 : 0);
+          }
+          targetCanvas.width = Math.max(1, totalW + 2);
+          targetCanvas.height = 9;
+          const drawPass = (ox, oy, color) => {
+            tCtx.fillStyle = color;
+            let cursorX = ox;
+            for (const ch of text) {
+              const glyph = BITMAP_FONT[ch];
+              if (!glyph) continue;
+              const gw = glyph[0].length;
+              for (let r = 0; r < glyph.length; r++) {
+                const row = glyph[r];
+                for (let c = 0; c < gw; c++) {
+                  if (row[c] === "1") tCtx.fillRect(cursorX + c, oy + r, 1, 1);
+                }
+              }
+              cursorX += gw + 1;
+            }
+          };
+          drawPass(1, 1, shadowColor);
+          drawPass(0, 1, "rgba(10, 26, 16, 0.45)");
+          drawPass(0, 0, fillColor);
+        }
+
+        const HINT_TEXT = "DRAG ANY KITE!";
+        const CREDIT_TEXT = "BY SASANKA RAJAPAKSHA";
+        const hintCanvas = document.createElement("canvas");
+        const creditCanvas = document.createElement("canvas");
+        const clockCanvas = document.createElement("canvas");
+        bakeBitmapText(hintCanvas, HINT_TEXT, "#F9FFF7", "#18471E");
+        bakeBitmapText(creditCanvas, CREDIT_TEXT, "#EDF7EC", "#102818");
+
+        // Automatic local-time day/night state (6:00 AM–5:59 PM = Day, else Night)
+        const pad2 = (n) => (n < 10 ? "0" + n : String(n));
+        function getInitialIsNight() {
+          const h = new Date().getHours();
+          return h >= 18 || h < 6;
+        }
+        let isNight = getInitialIsNight();
+        let lastClockSecond = -1;
+        let clockText = "";
+        bakeBitmapText(clockCanvas, "12:00:00 AM", "#F9FFF7", "#102818");
+
+        function syncClockAndMode(forceRebake) {
+          const now = new Date();
+          const sec = now.getSeconds();
+          if (!forceRebake && sec === lastClockSecond) return;
+          lastClockSecond = sec;
+
+          const h24 = now.getHours();
+          const min = now.getMinutes();
+          const ampm = h24 >= 12 ? "PM" : "AM";
+          const h12 = h24 % 12 || 12;
+          const nextClock = pad2(h12) + ":" + pad2(min) + ":" + pad2(sec) + " " + ampm;
+          const nextIsNight = h24 >= 18 || h24 < 6;
+          const modeChanged = nextIsNight !== isNight;
+
+          if (modeChanged) {
+            isNight = nextIsNight;
+            if (isNight) {
+              if (activeDragPair) endDrag(null);
+              if (hoveredPair) {
+                hoveredPair.isHovered = false;
+                hoveredPair = null;
+              }
+              updateCursorClass();
+            }
+            bakeStaticSky();
+            bakeStaticHills();
+          }
+
+          if (forceRebake || modeChanged) {
+            bakeBitmapText(
+              creditCanvas,
+              CREDIT_TEXT,
+              isNight ? "#C9DCF7" : "#EDF7EC",
+              isNight ? "#0B1626" : "#102818"
+            );
+          }
+
+          if (forceRebake || modeChanged || nextClock !== clockText) {
+            clockText = nextClock;
+            bakeBitmapText(
+              clockCanvas,
+              clockText,
+              isNight ? "#EAF2FF" : "#F9FFF7",
+              isNight ? "#0B1626" : "#18471E"
+            );
+          }
+        }
+
+        function drawBitmapHint(text, x, y, fadeAmount) {
+          if (fadeAmount <= 0.01) return;
+          // Fast single-blit path before the first drag
+          if (fadeAmount >= 0.99 && hintCanvas.width > 0) {
+            ctx.drawImage(hintCanvas, Math.round(x), Math.round(y));
+            return;
+          }
+          const threshold = fadeAmount * 16;
+          const drawPass = (ox, oy, color) => {
+            ctx.fillStyle = color;
+            let cursorX = Math.round(x) + ox;
+            const startY = Math.round(y) + oy;
+            for (const ch of text) {
+              const glyph = BITMAP_FONT[ch];
+              if (!glyph) continue;
+              const gw = glyph[0].length;
+              for (let r = 0; r < glyph.length; r++) {
+                const row = glyph[r];
+                for (let c = 0; c < gw; c++) {
+                  if (row[c] === "1") {
+                    const gx = cursorX + c;
+                    const gy = startY + r;
+                    if (BAYER4[gy & 3][gx & 3] < threshold) {
+                      ctx.fillRect(gx, gy, 1, 1);
+                    }
+                  }
+                }
+              }
+              cursorX += gw + 1;
+            }
+          };
+          drawPass(1, 1, "#18471E");
+          drawPass(0, 1, "rgba(24, 71, 30, 0.55)");
+          drawPass(0, 0, "#F9FFF7");
+        }
+
+        // -------------------------------------------------------------------
+        // 4. Four-Layer Rolling Pixel Hills Parametric Functions
+        // -------------------------------------------------------------------
+        function getFarHillY(x) {
+          const nx = x / Math.max(vw, 1);
+          return (
+            vh * 0.675 +
+            Math.sin(nx * Math.PI * 1.9 + 1.1) * vh * 0.042 +
+            Math.cos(nx * Math.PI * 3.4 - 0.5) * vh * 0.014
+          );
+        }
+
+        function getBackHillY(x) {
+          const nx = x / Math.max(vw, 1);
+          return (
+            vh * 0.728 +
+            Math.sin(nx * Math.PI * 1.85 + 0.5) * vh * 0.038 +
+            Math.sin(nx * Math.PI * 3.1 - 0.8) * vh * 0.012
+          );
+        }
+
+        function getMidHillY(x) {
+          const nx = x / Math.max(vw, 1);
+          return (
+            vh * 0.785 +
+            Math.sin(nx * Math.PI * 1.55 + 2.35) * vh * 0.034 +
+            Math.cos(nx * Math.PI * 2.8 + 0.4) * vh * 0.011
+          );
+        }
+
+        function getFrontHillY(x) {
+          const nx = x / Math.max(vw, 1);
+          return (
+            vh * 0.862 +
+            Math.sin(nx * Math.PI * 1.4 - 0.35) * vh * 0.026 +
+            Math.sin(nx * Math.PI * 2.9 + 1.2) * vh * 0.009
+          );
+        }
+
+        function getKidGroundY(x, depthBand) {
+          return lerp(getMidHillY(x) + vh * 0.018, getFrontHillY(x) + vh * 0.038, depthBand);
+        }
+
+        function getKiteBounds() {
+          const padX = Math.round(28 * spriteScale);
+          const minY = Math.round(26 * spriteScale);
+          const maxY = Math.max(minY + 34, vh * 0.56);
+          return { minX: padX, maxX: Math.max(padX + 10, vw - padX), minY, maxY };
+        }
+
+        function getKidBounds() {
+          const padX = Math.round(24 * spriteScale);
+          return { minX: padX, maxX: Math.max(padX + 10, vw - padX) };
+        }
+
+        // -------------------------------------------------------------------
+        // 5. True-Color 24-Bit Sky & 4-Layer Rolling Hills Bakers
+        // -------------------------------------------------------------------
+        const SKY_STOPS = Object.freeze([
+          Object.freeze({ t: 0.0, rgb: Object.freeze(hexToRgb("#2F7FD9")) }),
+          Object.freeze({ t: 0.24, rgb: Object.freeze(hexToRgb("#4A9BE8")) }),
+          Object.freeze({ t: 0.48, rgb: Object.freeze(hexToRgb("#72B9F9")) }),
+          Object.freeze({ t: 0.72, rgb: Object.freeze(hexToRgb("#A3D7FD")) }),
+          Object.freeze({ t: 0.9, rgb: Object.freeze(hexToRgb("#CDECFD")) }),
+          Object.freeze({ t: 1.0, rgb: Object.freeze(hexToRgb("#ECF8FF")) }),
+        ]);
+
+        const NIGHT_SKY_STOPS = Object.freeze([
+          Object.freeze({ t: 0.0, rgb: Object.freeze(hexToRgb("#0A1228")) }),
+          Object.freeze({ t: 0.28, rgb: Object.freeze(hexToRgb("#111E40")) }),
+          Object.freeze({ t: 0.56, rgb: Object.freeze(hexToRgb("#1B2F5C")) }),
+          Object.freeze({ t: 0.82, rgb: Object.freeze(hexToRgb("#29447A")) }),
+          Object.freeze({ t: 1.0, rgb: Object.freeze(hexToRgb("#3A5B94")) }),
+        ]);
+
+        function sampleSkyGradient(t, stops) {
+          const ct = clamp(t, 0, 1);
+          for (let i = 0; i < stops.length - 1; i++) {
+            const a = stops[i];
+            const b = stops[i + 1];
+            if (ct >= a.t && ct <= b.t) {
+              const local = (ct - a.t) / Math.max(0.0001, b.t - a.t);
+              return mixRgb(a.rgb, b.rgb, local);
+            }
+          }
+          return stops[stops.length - 1].rgb;
+        }
+
+        function bakeStaticSky() {
+          skyCanvas.width = vw;
+          skyCanvas.height = vh;
+          const img = skyCtx.createImageData(vw, vh);
+          const data = img.data;
+
+          const skyMaxY = Math.max(1, Math.floor(vh * 0.8));
+          const orbX = Math.round(vw * 0.83);
+          const orbY = Math.round(vh * 0.165);
+          const orbR = clamp(Math.round(Math.min(vw, vh) * 0.07), 16, 30);
+
+          const stops = isNight ? NIGHT_SKY_STOPS : SKY_STOPS;
+          const glowInner = isNight ? hexToRgb("#9EC2F0") : hexToRgb("#FFE89E");
+          const glowOuter = isNight ? hexToRgb("#5075B0") : hexToRgb("#FFF5CC");
+          const steps = 16;
+
+          for (let y = 0; y < vh; y++) {
+            const baseNorm = clamp(y / skyMaxY, 0, 1);
+            for (let x = 0; x < vw; x++) {
+              const bayer = (BAYER4[y & 3][x & 3] + 0.5) / 16 - 0.5;
+              const ditheredNorm = clamp(baseNorm + bayer * (0.75 / steps), 0, 1);
+              const qNorm = Math.round(ditheredNorm * steps) / steps;
+              let col = sampleSkyGradient(qNorm, stops);
+
+              // Atmospheric halo around sun (day) or crescent moon (night)
+              const dist = Math.hypot(x - orbX, y - orbY);
+              const haloRadius = isNight ? orbR * 3.8 : orbR * 4.2;
+              if (dist < haloRadius) {
+                const haloT = clamp(1 - dist / haloRadius, 0, 1);
+                const haloCurve = haloT * haloT;
+                const glowCol = dist < orbR * 1.9 ? glowInner : glowOuter;
+                const maxMix = isNight ? 0.44 : 0.72;
+                const ditherMix = clamp(haloCurve * maxMix + bayer * 0.08, 0, 0.78);
+                col = mixRgb(col, glowCol, ditherMix);
+              }
+
+              const idx = (y * vw + x) * 4;
+              data[idx] = col[0];
+              data[idx + 1] = col[1];
+              data[idx + 2] = col[2];
+              data[idx + 3] = 255;
+            }
+          }
+
+          skyCtx.putImageData(img, 0, 0);
+        }
+
+        function bakeStaticHills() {
+          hillsCanvas.width = vw;
+          hillsCanvas.height = vh;
+          const img = hillsCtx.createImageData(vw, vh);
+          const data = img.data;
+
+          // Day: sunlit meadow greens · Night: calm moonlit nocturnal emerald tones
+          const farRim = hexToRgb(isNight ? "#336058" : "#B7E69C");
+          const farTop = hexToRgb(isNight ? "#244841" : "#97D58E");
+          const farLow = hexToRgb(isNight ? "#1C3A35" : "#79C179");
+
+          const backRim = hexToRgb(isNight ? "#2D594D" : "#9CE07F");
+          const backTop = hexToRgb(isNight ? "#1D4037" : "#76C96B");
+          const backLow = hexToRgb(isNight ? "#15322C" : "#5AA958");
+
+          const midRim = hexToRgb(isNight ? "#285547" : "#86DA6B");
+          const midTop = hexToRgb(isNight ? "#17372D" : "#58B654");
+          const midLow = hexToRgb(isNight ? "#102921" : "#419746");
+
+          const frontRim = hexToRgb(isNight ? "#2B5D4D" : "#75D160");
+          const frontRimSun = hexToRgb(isNight ? "#59917E" : "#E6FFBF");
+          const frontSun = hexToRgb(isNight ? "#14372B" : "#4FB04D");
+          const frontTop = hexToRgb(isNight ? "#112E24" : "#419E45");
+          const frontMid = hexToRgb(isNight ? "#0C231B" : "#31843B");
+          const frontLow = hexToRgb(isNight ? "#081913" : "#226830");
+
+          for (let x = 0; x < vw; x++) {
+            const ry = Math.floor(getFarHillY(x));
+            const by = Math.floor(getBackHillY(x));
+            const my = Math.floor(getMidHillY(x));
+            const fy = Math.floor(getFrontHillY(x));
+
+            // Subtle sunlit slope modulation (warmer right-facing crests toward the sun!)
+            const slopeDiff = getFrontHillY(x + 2) - getFrontHillY(x - 2);
+            const sunCatch = clamp(-slopeDiff * 0.16, -0.15, 0.25);
+
+            for (let y = ry; y < vh; y++) {
+              const bayer = ((BAYER4[y & 3][x & 3] + 0.5) / 16 - 0.5) * 0.12;
+              let col = null;
+
+              if (y >= fy) {
+                const depth = y - fy;
+                const dNorm = clamp(depth / Math.max(1, vh - fy), 0, 1);
+                if (depth === 0) {
+                  col = mixRgb(frontRim, frontRimSun, Math.max(0, sunCatch * 0.8));
+                } else if (depth === 1) {
+                  col = mixRgb(frontRim, frontSun, 0.45);
+                } else if (depth === 2 && ((x + y) & 1) === 0) {
+                  col = frontSun;
+                } else {
+                  const t = clamp(dNorm + bayer, 0, 1);
+                  const qt = Math.round(t * 7) / 7;
+                  if (qt < 0.45) {
+                    col = mixRgb(frontSun, frontTop, qt / 0.45);
+                  } else if (qt < 0.78) {
+                    col = mixRgb(frontTop, frontMid, (qt - 0.45) / 0.33);
+                  } else {
+                    col = mixRgb(frontMid, frontLow, (qt - 0.78) / 0.22);
+                  }
+                }
+              } else if (y >= my) {
+                const depth = y - my;
+                const dNorm = clamp(depth / Math.max(1, fy - my), 0, 1);
+                if (depth === 0) col = midRim;
+                else if (depth === 1) col = mixRgb(midRim, midTop, 0.5);
+                else {
+                  const qt = Math.round(clamp(dNorm + bayer, 0, 1) * 5) / 5;
+                  col = mixRgb(midTop, midLow, qt);
+                }
+              } else if (y >= by) {
+                const depth = y - by;
+                const dNorm = clamp(depth / Math.max(1, my - by), 0, 1);
+                if (depth === 0) col = backRim;
+                else {
+                  const qt = Math.round(clamp(dNorm + bayer, 0, 1) * 5) / 5;
+                  col = mixRgb(backTop, backLow, qt);
+                }
+              } else if (y >= ry) {
+                const depth = y - ry;
+                const dNorm = clamp(depth / Math.max(1, by - ry), 0, 1);
+                if (depth === 0) col = farRim;
+                else {
+                  const qt = Math.round(clamp(dNorm + bayer, 0, 1) * 4) / 4;
+                  col = mixRgb(farTop, farLow, qt);
+                }
+              }
+
+              if (col) {
+                const idx = (y * vw + x) * 4;
+                data[idx] = col[0];
+                data[idx + 1] = col[1];
+                data[idx + 2] = col[2];
+                data[idx + 3] = 255;
+              }
+            }
+          }
+
+          hillsCtx.putImageData(img, 0, 0);
+        }
+
+        // -------------------------------------------------------------------
+        // 6. Volumetric 24-Bit Pixel Cloud Sprites (5-Tone Shaded Puffs)
+        // -------------------------------------------------------------------
+        function buildCloudSprite(puffs, w, h, palette) {
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          const cCtx = c.getContext("2d");
+          if (!cCtx) return c;
+          const img = cCtx.createImageData(w, h);
+          const d = img.data;
+
+          const topWhite = palette[0];
+          const warmCrown = palette[1];
+          const midIce = palette[2];
+          const shadowSky = palette[3];
+          const deepBase = palette[4];
+          const flatBottomY = h - 5;
+
+          for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+              if (y > flatBottomY) continue;
+              let inside = false;
+              let bestLight = -999;
+
+              for (const p of puffs) {
+                const dx = x - p.x;
+                const dy = y - p.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist <= p.r) {
+                  inside = true;
+                  const nx = dx / p.r;
+                  const ny = dy / p.r;
+                  const light = nx * 0.38 - ny * 0.78 + (1 - dist / p.r) * 0.35;
+                  if (light > bestLight) bestLight = light;
+                }
+              }
+
+              if (!inside && y >= flatBottomY - 8 && y <= flatBottomY && x >= 8 && x <= w - 9) {
+                const cornerX = x < 14 ? 14 - x : x > w - 15 ? x - (w - 15) : 0;
+                const cornerY = y > flatBottomY - 5 ? y - (flatBottomY - 5) : 0;
+                if (cornerX * cornerX + cornerY * cornerY <= 36) {
+                  inside = true;
+                  bestLight = (flatBottomY - y) * 0.08 - 0.55;
+                }
+              }
+              if (!inside) continue;
+
+              const yNorm = y / Math.max(1, flatBottomY);
+              const bayer = ((BAYER4[y & 3][x & 3] + 0.5) / 16 - 0.5) * 0.14;
+              const score = bestLight - yNorm * 0.58 + bayer;
+
+              let col;
+              if (score > 0.32) col = topWhite;
+              else if (score > 0.08) col = warmCrown;
+              else if (score > -0.18) col = midIce;
+              else if (score > -0.44) col = shadowSky;
+              else col = deepBase;
+
+              const idx = (y * w + x) * 4;
+              d[idx] = col[0];
+              d[idx + 1] = col[1];
+              d[idx + 2] = col[2];
+              d[idx + 3] = 255;
+            }
+          }
+
+          cCtx.putImageData(img, 0, 0);
+          return c;
+        }
+
+        const DAY_CLOUD_PAL = Object.freeze([
+          hexToRgb("#FFFFFF"),
+          hexToRgb("#FFFDF5"),
+          hexToRgb("#E6F4FD"),
+          hexToRgb("#C2E0F7"),
+          hexToRgb("#9DC7EA"),
+        ]);
+        const NIGHT_CLOUD_PAL = Object.freeze([
+          hexToRgb("#6B84AD"),
+          hexToRgb("#546D96"),
+          hexToRgb("#3D537B"),
+          hexToRgb("#293B5E"),
+          hexToRgb("#1C2A45"),
+        ]);
+
+        const CLOUD_DEFS = Object.freeze([
+          {
+            puffs: [
+              { x: 18, y: 21, r: 11 },
+              { x: 30, y: 15, r: 14 },
+              { x: 46, y: 13, r: 15 },
+              { x: 60, y: 18, r: 12 },
+              { x: 40, y: 22, r: 12 },
+            ],
+            w: 78,
+            h: 34,
+          },
+          {
+            puffs: [
+              { x: 15, y: 17, r: 9 },
+              { x: 26, y: 12, r: 12 },
+              { x: 39, y: 14, r: 11 },
+              { x: 49, y: 18, r: 9 },
+            ],
+            w: 64,
+            h: 28,
+          },
+          {
+            puffs: [
+              { x: 14, y: 14, r: 8 },
+              { x: 25, y: 10, r: 10 },
+              { x: 37, y: 13, r: 9 },
+            ],
+            w: 52,
+            h: 23,
+          },
+        ]);
+
+        const cloudSprites = CLOUD_DEFS.map((d) => buildCloudSprite(d.puffs, d.w, d.h, DAY_CLOUD_PAL));
+        const nightCloudSprites = CLOUD_DEFS.map((d) => buildCloudSprite(d.puffs, d.w, d.h, NIGHT_CLOUD_PAL));
+
+        const clouds = [];
+        const breezeLines = [];
+        const grassTufts = [];
+        const stars = [];
+        const fireflies = [];
+
+        function initEnvironment() {
+          clouds.length = 0;
+          const defs = [
+            { xFrac: 0.09, yFrac: 0.14, spriteIdx: 0, speed: 5.5 },
+            { xFrac: 0.34, yFrac: 0.25, spriteIdx: 1, speed: 4.2 },
+            { xFrac: 0.58, yFrac: 0.1, spriteIdx: 0, speed: 6.4 },
+            { xFrac: 0.84, yFrac: 0.31, spriteIdx: 2, speed: 3.6 },
+            { xFrac: 0.22, yFrac: 0.4, spriteIdx: 2, speed: 3.2 },
+            { xFrac: 0.72, yFrac: 0.42, spriteIdx: 2, speed: 2.9 },
+            { xFrac: 0.95, yFrac: 0.19, spriteIdx: 1, speed: 4.9 },
+          ];
+          for (const d of defs) {
+            clouds.push({
+              x: d.xFrac * vw,
+              yFrac: d.yFrac,
+              spriteIdx: d.spriteIdx,
+              speed: d.speed,
+            });
+          }
+
+          breezeLines.length = 0;
+          for (let i = 0; i < 7; i++) {
+            breezeLines.push(createBreezeLine(rand(-40, vw + 20)));
+          }
+
+          grassTufts.length = 0;
+          const tuftCount = 46;
+          for (let i = 0; i < tuftCount; i++) {
+            const hill = i % 3 === 0 ? "front" : i % 2 === 0 ? "mid" : "frontLower";
+            grassTufts.push({
+              xFrac: (i + rand(0.15, 0.85)) / tuftCount,
+              hill,
+              offsetY: hill === "frontLower" ? rand(0.02, 0.095) : rand(-0.004, 0.018),
+              h: Math.floor(rand(4, 7)),
+              phase: rand(0, Math.PI * 2),
+              base: hill === "mid" ? "#317D35" : "#226128",
+              mid: hill === "mid" ? "#4CA748" : "#388F3C",
+              tip: hill === "mid" ? "#7AD96A" : "#68CC5A",
+              nBase: hill === "mid" ? "#0B1E18" : "#071410",
+              nMid: hill === "mid" ? "#133329" : "#0E2820",
+              nTip: hill === "mid" ? "#265949" : "#1F4D3F",
+            });
+          }
+
+          // Twinkling night sky stars (avoid overlapping directly on the crescent moon)
+          stars.length = 0;
+          const starColors = ["#FFFFFF", "#DCEBFF", "#FFEFA8"];
+          for (let i = 0; i < 68; i++) {
+            const xFrac = rand(0.02, 0.98);
+            const yFrac = rand(0.03, 0.64);
+            if (Math.hypot(xFrac - 0.83, yFrac - 0.165) < 0.085) continue;
+            stars.push({
+              xFrac,
+              yFrac,
+              size: Math.random() > 0.84 ? 2 : 1,
+              color: starColors[i % starColors.length],
+              phase: rand(0, Math.PI * 2),
+              speed: rand(1.2, 3.1),
+            });
+          }
+
+          // Gentle floating pixel fireflies across the nocturnal meadow
+          fireflies.length = 0;
+          for (let i = 0; i < 24; i++) {
+            fireflies.push({
+              baseX: rand(0.04, 0.96),
+              baseY: rand(0.62, 0.92),
+              driftX: rand(6, 18),
+              driftY: rand(3, 9),
+              speedX: rand(0.35, 0.85),
+              speedY: rand(0.55, 1.15),
+              phase: rand(0, Math.PI * 2),
+              pulseSpeed: rand(1.4, 2.9),
+              warm: i % 3 !== 0,
+            });
+          }
+        }
+
+        function createBreezeLine(startX) {
+          return {
+            x: startX !== undefined ? startX : -rand(48, 92),
+            yFrac: rand(0.12, 0.62),
+            length: Math.floor(rand(42, 78)),
+            speed: rand(34, 60),
+            amp: rand(2.5, 5.2),
+            freq: rand(0.06, 0.11),
+            phase: rand(0, Math.PI * 2),
+            curlEnd: Math.random() > 0.3,
+            age: 0,
+            maxAge: rand(6, 11),
+          };
+        }
+
+        // -------------------------------------------------------------------
+        // 7. Five Distinct 24-Bit Kid & Matching Kite Profiles (3-Tone Shaded!)
+        // -------------------------------------------------------------------
+        const PAIR_PROFILES = Object.freeze([
+          {
+            id: "coral",
+            xFrac: 0.14,
+            kiteYFrac: 0.27,
+            depthBand: 0.46,
+            tallOffset: 0,
+            kiteShape: "diamond",
+            kiteColorA: "#FF6360",
+            kiteColorALit: "#FF8C88",
+            kiteColorAShad: "#DE4340",
+            kiteColorB: "#FFE468",
+            kiteColorBLit: "#FFF29E",
+            kiteColorBShad: "#E6BC35",
+            kiteAccent: "#992A2A",
+            kiteSpar: "#F9ECCE",
+            kiteSparShade: "#CCA770",
+            tailStyle: "bows",
+            tailColorA: "#FFF6E5",
+            tailColorAShad: "#EAD2AF",
+            tailColorB: "#FF6360",
+            tailColorBShad: "#CC3B3B",
+            outline: "#3A221E",
+            skin: "#F4C4A0",
+            skinLit: "#FAD9BD",
+            skinShade: "#D69B75",
+            cheek: "#ED8980",
+            hair: "#3E2920",
+            hairHighlight: "#6B493A",
+            hairShade: "#271812",
+            hairStyle: "short",
+            shirt: "#FF6360",
+            shirtLit: "#FF8B87",
+            shirtShade: "#D1403E",
+            shirtTrim: "#FFF2F0",
+            bottom: "#466380",
+            bottomShade: "#30475E",
+            shoe: "#D13F3F",
+            shoeLit: "#F06464",
+          },
+          {
+            id: "marigold",
+            xFrac: 0.32,
+            kiteYFrac: 0.19,
+            depthBand: 0.14,
+            tallOffset: -1,
+            kiteShape: "delta",
+            kiteColorA: "#FDB833",
+            kiteColorALit: "#FFD26B",
+            kiteColorAShad: "#D98C1A",
+            kiteColorB: "#FFF2C4",
+            kiteColorBLit: "#FFFCEB",
+            kiteColorBShad: "#EBD08A",
+            kiteAccent: "#9E560C",
+            kiteSpar: "#FFFFFF",
+            kiteSparShade: "#D6DCE3",
+            tailStyle: "ribbons",
+            tailColorA: "#FDB833",
+            tailColorAShad: "#D68214",
+            tailColorB: "#FF7B33",
+            tailColorBShad: "#CF5215",
+            outline: "#382416",
+            skin: "#D9A077",
+            skinLit: "#E8B792",
+            skinShade: "#B57B56",
+            cheek: "#CC7862",
+            hair: "#2E1E19",
+            hairHighlight: "#593E34",
+            hairShade: "#1C120E",
+            hairStyle: "ponytail",
+            shirt: "#FDB833",
+            shirtLit: "#FFD56E",
+            shirtShade: "#D48817",
+            shirtTrim: "#FFF7DB",
+            bottom: "#4B5668",
+            bottomShade: "#333C4B",
+            shoe: "#D97706",
+            shoeLit: "#F5A030",
+          },
+          {
+            id: "violet",
+            xFrac: 0.5,
+            kiteYFrac: 0.32,
+            depthBand: 0.74,
+            tallOffset: 2,
+            kiteShape: "diamond",
+            kiteColorA: "#8B63F2",
+            kiteColorALit: "#B094FA",
+            kiteColorAShad: "#6841CC",
+            kiteColorB: "#E0D6FF",
+            kiteColorBLit: "#F5F0FF",
+            kiteColorBShad: "#BEAEEB",
+            kiteAccent: "#472B8C",
+            kiteSpar: "#FAF4E8",
+            kiteSparShade: "#CBBCA4",
+            tailStyle: "bows",
+            tailColorA: "#F8F3FF",
+            tailColorAShad: "#DCD0F2",
+            tailColorB: "#8B63F2",
+            tailColorBShad: "#613CB8",
+            outline: "#271C36",
+            skin: "#8E5B3E",
+            skinLit: "#AA7250",
+            skinShade: "#6E422B",
+            cheek: "#9E5346",
+            hair: "#231917",
+            hairHighlight: "#4D3934",
+            hairShade: "#140E0D",
+            hairStyle: "curly",
+            shirt: "#8B63F2",
+            shirtLit: "#AB8DF7",
+            shirtShade: "#6640C7",
+            shirtTrim: "#EFEAFF",
+            bottom: "#C9B084",
+            bottomShade: "#A38A62",
+            shoe: "#613CC2",
+            shoeLit: "#8662E0",
+          },
+          {
+            id: "teal",
+            xFrac: 0.69,
+            kiteYFrac: 0.18,
+            depthBand: 0.22,
+            tallOffset: 0,
+            kiteShape: "delta",
+            kiteColorA: "#16B8A6",
+            kiteColorALit: "#4CD4C4",
+            kiteColorAShad: "#0C8F80",
+            kiteColorB: "#CCFBF1",
+            kiteColorBLit: "#F0FFFC",
+            kiteColorBShad: "#9CE0D2",
+            kiteAccent: "#096158",
+            kiteSpar: "#FFFFFF",
+            kiteSparShade: "#D2E3E0",
+            tailStyle: "ribbons",
+            tailColorA: "#16B8A6",
+            tailColorAShad: "#0A8779",
+            tailColorB: "#38BDF8",
+            tailColorBShad: "#1B8FC7",
+            outline: "#193033",
+            skin: "#F8D2B8",
+            skinLit: "#FFE4D1",
+            skinShade: "#D9A88A",
+            cheek: "#ED9B8E",
+            hair: "#5C3D2E",
+            hairHighlight: "#8A5E48",
+            hairShade: "#3B261C",
+            hairStyle: "cap",
+            shirt: "#16B8A6",
+            shirtLit: "#42D1C0",
+            shirtShade: "#0C8A7C",
+            shirtTrim: "#E6FFFA",
+            bottom: "#2C4270",
+            bottomShade: "#1D2C4D",
+            shoe: "#0D8A7E",
+            shoeLit: "#29B5A8",
+          },
+          {
+            id: "tangerine",
+            xFrac: 0.86,
+            kiteYFrac: 0.29,
+            depthBand: 0.6,
+            tallOffset: 1,
+            kiteShape: "diamond",
+            kiteColorA: "#FF7E2E",
+            kiteColorALit: "#FFA466",
+            kiteColorAShad: "#DB5A14",
+            kiteColorB: "#9EF2C9",
+            kiteColorBLit: "#CCFCE4",
+            kiteColorBShad: "#6ACFA0",
+            kiteAccent: "#9E380B",
+            kiteSpar: "#FFFBE8",
+            kiteSparShade: "#D1BA92",
+            tailStyle: "bows",
+            tailColorA: "#FFFBEB",
+            tailColorAShad: "#E6DCBC",
+            tailColorB: "#2DD49A",
+            tailColorBShad: "#169E70",
+            outline: "#382114",
+            skin: "#EAB996",
+            skinLit: "#F5D0B5",
+            skinShade: "#C9926E",
+            cheek: "#E48A77",
+            hair: "#6B3E26",
+            hairHighlight: "#9C6140",
+            hairShade: "#472716",
+            hairStyle: "tousled",
+            shirt: "#FF7E2E",
+            shirtLit: "#FFA261",
+            shirtShade: "#D45813",
+            shirtTrim: "#FFF0E5",
+            bottom: "#546E48",
+            bottomShade: "#3B4F32",
+            shoe: "#059669",
+            shoeLit: "#2CC494",
+          },
+        ].map((profile) => Object.freeze(profile)));
+
+        const pairs = [];
+
+        function createTailNodes(anchorX, anchorY, count, segLen) {
+          const nodes = [];
+          for (let i = 0; i < count; i++) {
+            nodes.push({
+              x: anchorX - i * segLen * 0.9,
+              y: anchorY + i * segLen * 0.42,
+              px: anchorX - i * segLen * 0.9,
+              py: anchorY + i * segLen * 0.42,
+            });
+          }
+          return nodes;
+        }
+
+        function initPairs() {
+          pairs.length = 0;
+          const tailCount = 11;
+          const segLen = 5.2 * spriteScale;
+
+          PAIR_PROFILES.forEach((profile, index) => {
+            const x = profile.xFrac * vw;
+            const kiteY = profile.kiteYFrac * vh;
+            const groundY = getKidGroundY(x, profile.depthBand);
+            const facing = index % 2 === 0 ? 1 : -1;
+
+            pairs.push({
+              profile,
+              index,
+              drawPriority: index,
+              // Kid kinematics (virtual pixel space)
+              kidX: x - facing * 16 * spriteScale,
+              kidY: groundY,
+              kidVx: 0,
+              facing,
+              walkPhase: rand(0, Math.PI * 2),
+              runBlend: 0,
+              blinkTimer: rand(2.2, 6.4),
+              blinkDuration: 0,
+              handX: x,
+              handY: groundY - 22 * spriteScale,
+              // Kite kinematics
+              kiteX: x,
+              kiteY,
+              kiteVx: 0,
+              kiteVy: 0,
+              kiteAngle: 0.14,
+              bobPhase: rand(0, Math.PI * 2),
+              homeX: x,
+              homeY: kiteY,
+              wanderX: x,
+              wanderY: kiteY,
+              wanderTimer: rand(1.2, 3.8),
+              settleTimer: 0,
+              isHovered: false,
+              isDragged: false,
+              tailNodes: createTailNodes(x, kiteY + 18 * spriteScale, tailCount, segLen),
+              tailNodesB:
+                profile.kiteShape === "delta"
+                  ? createTailNodes(x + 8 * spriteScale, kiteY + 12 * spriteScale, 9, segLen * 0.88)
+                  : null,
+            });
+          });
+          syncOrderedPairs();
+        }
+
+        function getKiteSize(pair) {
+          const base = 18.5 * spriteScale;
+          return pair.isDragged ? base * 1.1 : pair.isHovered ? base * 1.055 : base;
+        }
+
+        function getKiteWorldAnchors(pair) {
+          const s = getKiteSize(pair);
+          const cos = Math.cos(pair.kiteAngle);
+          const sin = Math.sin(pair.kiteAngle);
+          const toWorld = (lx, ly) => ({
+            x: pair.kiteX + lx * cos - ly * sin,
+            y: pair.kiteY + lx * sin + ly * cos,
+          });
+
+          if (pair.profile.kiteShape === "diamond") {
+            return {
+              size: s,
+              bridle: toWorld(0, -s * 0.12),
+              bridleTop: toWorld(0, -s * 0.56),
+              bridleLeft: toWorld(-s * 0.36, 0),
+              bridleRight: toWorld(s * 0.36, 0),
+              tailA: toWorld(0, s * 1.16),
+              tailB: null,
+            };
+          } else {
+            return {
+              size: s,
+              bridle: toWorld(0, -s * 0.08),
+              bridleTop: toWorld(0, -s * 0.45),
+              bridleLeft: toWorld(-s * 0.38, s * 0.14),
+              bridleRight: toWorld(s * 0.38, s * 0.14),
+              tailA: toWorld(-s * 0.34, s * 0.55),
+              tailB: toWorld(s * 0.34, s * 0.55),
+            };
+          }
+        }
+
+        // Exact integer hand-spool position locked to drawPixelKid geometry
+        function updateKidHandAnchor(pair) {
+          const ks = spriteScale;
+          const reachRight = pair.kiteX >= pair.kidX ? 1 : -1;
+          const moving = Math.abs(pair.kidVx) > 4;
+          const stride = Math.sin(pair.walkPhase);
+          const bounce = moving ? Math.round(Math.abs(stride) * (1.2 + pair.runBlend * 2.2)) : 0;
+          const leanX = Math.round(clamp(pair.kidVx / (125 * ks), -1, 1) * 2 * ks);
+          const torsoY = Math.round(pair.kidY) - bounce - Math.round((21 + pair.profile.tallOffset) * ks);
+
+          pair.handX = Math.round(pair.kidX) + leanX + Math.round(reachRight * 10 * ks);
+          pair.handY = torsoY + Math.round((pair.runBlend > 0.5 ? -3 : -1) * ks);
+        }
+
+        // -------------------------------------------------------------------
+        // 8. Responsive Resize (24-Bit Crisp HD Pixel Grid)
+        // -------------------------------------------------------------------
+        function resize() {
+          const prevVW = vw || 640;
+          const prevVH = vh || 360;
+          screenW = window.innerWidth;
+          screenH = window.innerHeight;
+
+          // Target crisp 24-bit HD pixel density while bounding canvas memory on extreme displays
+          pixelSize = clamp(Math.floor(Math.min(screenW / 540, screenH / 320)), 2, 6);
+          const minSafeScale = Math.max(pixelSize, Math.ceil(screenW / 960), Math.ceil(screenH / 600));
+          pixelSize = minSafeScale;
+          vw = clamp(Math.ceil(screenW / pixelSize), 190, 960);
+          vh = clamp(Math.ceil(screenH / pixelSize), 150, 600);
+          spriteScale = clamp(Math.min(vw / 580, vh / 350), 0.56, 1.15);
+
+          bufCanvas.width = vw;
+          bufCanvas.height = vh;
+          ctx.imageSmoothingEnabled = false;
+
+          displayCanvas.width = vw * pixelSize;
+          displayCanvas.height = vh * pixelSize;
+          displayCanvas.style.width = vw * pixelSize + "px";
+          displayCanvas.style.height = vh * pixelSize + "px";
+          displayCtx.imageSmoothingEnabled = false;
+
+          bakeStaticSky();
+          bakeStaticHills();
+
+          for (const c of clouds) {
+            c.x = (c.x / Math.max(prevVW, 1)) * vw;
+          }
+
+          const kBounds = getKiteBounds();
+          const pBounds = getKidBounds();
+          for (const pair of pairs) {
+            pair.kiteX = clamp((pair.kiteX / Math.max(prevVW, 1)) * vw, kBounds.minX, kBounds.maxX);
+            pair.kiteY = clamp((pair.kiteY / Math.max(prevVH, 1)) * vh, kBounds.minY, kBounds.maxY);
+            pair.homeX = clamp((pair.homeX / Math.max(prevVW, 1)) * vw, kBounds.minX, kBounds.maxX);
+            pair.homeY = clamp((pair.homeY / Math.max(prevVH, 1)) * vh, kBounds.minY, kBounds.maxY);
+            pair.wanderX = clamp((pair.wanderX / Math.max(prevVW, 1)) * vw, kBounds.minX, kBounds.maxX);
+            pair.wanderY = clamp((pair.wanderY / Math.max(prevVH, 1)) * vh, kBounds.minY, kBounds.maxY);
+            pair.kidX = clamp((pair.kidX / Math.max(prevVW, 1)) * vw, pBounds.minX, pBounds.maxX);
+            pair.kidY = getKidGroundY(pair.kidX, pair.profile.depthBand);
+            updateKidHandAnchor(pair);
+
+            const anchors = getKiteWorldAnchors(pair);
+            if (pair.tailNodes.length) {
+              const dx = anchors.tailA.x - pair.tailNodes[0].x;
+              const dy = anchors.tailA.y - pair.tailNodes[0].y;
+              for (const n of pair.tailNodes) {
+                n.x += dx;
+                n.y += dy;
+                n.px = n.x;
+                n.py = n.y;
+              }
+            }
+            if (pair.tailNodesB && anchors.tailB) {
+              const dx = anchors.tailB.x - pair.tailNodesB[0].x;
+              const dy = anchors.tailB.y - pair.tailNodesB[0].y;
+              for (const n of pair.tailNodesB) {
+                n.x += dx;
+                n.y += dy;
+                n.px = n.x;
+                n.py = n.y;
+              }
+            }
+          }
+        }
+
+        // -------------------------------------------------------------------
+        // 9. Pointer & Touch Interaction (Mouse, Pen, Mobile)
+        // -------------------------------------------------------------------
+        function getVirtualPoint(e) {
+          const r = displayCanvas.getBoundingClientRect();
+          return {
+            x: ((e.clientX - r.left) / Math.max(r.width, 1)) * vw,
+            y: ((e.clientY - r.top) / Math.max(r.height, 1)) * vh,
+          };
+        }
+
+        function updateCursorClass() {
+          displayCanvas.classList.toggle("is-dragging", Boolean(activeDragPair));
+          displayCanvas.classList.toggle("is-hovering", !activeDragPair && Boolean(hoveredPair));
+        }
+
+        // Cached draw order array avoids sorting/allocating twice per frame
+        const orderedPairs = [];
+        function syncOrderedPairs() {
+          orderedPairs.length = 0;
+          for (let i = 0; i < pairs.length; i++) orderedPairs.push(pairs[i]);
+          orderedPairs.sort((a, b) => {
+            if (a.isDragged !== b.isDragged) return a.isDragged ? 1 : -1;
+            if (a.profile.depthBand !== b.profile.depthBand) {
+              return a.profile.depthBand - b.profile.depthBand;
+            }
+            return a.drawPriority - b.drawPriority;
+          });
+        }
+
+        function getSortedPairsForDraw() {
+          if (orderedPairs.length !== pairs.length) syncOrderedPairs();
+          return orderedPairs;
+        }
+
+        function hitTestKite(vx, vy) {
+          const ordered = getSortedPairsForDraw();
+          const hitRadius = Math.max(24, 28 * spriteScale);
+          for (let i = ordered.length - 1; i >= 0; i--) {
+            const pair = ordered[i];
+            const dx = vx - pair.kiteX;
+            const dy = vy - pair.kiteY;
+            if (dx * dx + dy * dy <= hitRadius * hitRadius) {
+              return pair;
+            }
+          }
+          return null;
+        }
+
+        function promotePair(pair) {
+          let maxP = 0;
+          for (let i = 0; i < pairs.length; i++) {
+            if (pairs[i].drawPriority > maxP) maxP = pairs[i].drawPriority;
+          }
+          pair.drawPriority = maxP + 1;
+          syncOrderedPairs();
+        }
+
+        displayCanvas.addEventListener("pointerdown", (e) => {
+          if (isNight) return;
+          if (e.button !== 0 && e.pointerType === "mouse") return;
+          const pt = getVirtualPoint(e);
+          pointerVX = pt.x;
+          pointerVY = pt.y;
+
+          const hit = hitTestKite(pt.x, pt.y);
+          if (!hit) return;
+
+          e.preventDefault();
+          if (displayCanvas.setPointerCapture && Number.isInteger(e.pointerId)) {
+            try {
+              displayCanvas.setPointerCapture(e.pointerId);
+            } catch (_) {
+              // Ignore capture errors from synthetic or cancelled pointers
+            }
+          }
+          activeDragPair = hit;
+          hit.isDragged = true;
+          hit.isHovered = true;
+          dragOffsetX = hit.kiteX - pt.x;
+          dragOffsetY = hit.kiteY - pt.y;
+          lastDragSampleX = hit.kiteX;
+          lastDragSampleY = hit.kiteY;
+          dragVelocityX = 0;
+          dragVelocityY = 0;
+          promotePair(hit);
+
+          if (!hasDraggedOnce) hasDraggedOnce = true;
+          updateCursorClass();
+        });
+
+        displayCanvas.addEventListener("pointermove", (e) => {
+          if (isNight) return;
+          const pt = getVirtualPoint(e);
+          pointerVX = pt.x;
+          pointerVY = pt.y;
+
+          if (activeDragPair) {
+            e.preventDefault();
+            return;
+          }
+
+          const hit = hitTestKite(pt.x, pt.y);
+          if (hit !== hoveredPair) {
+            if (hoveredPair) hoveredPair.isHovered = false;
+            hoveredPair = hit;
+            if (hoveredPair) hoveredPair.isHovered = true;
+            updateCursorClass();
+          }
+        });
+
+        function endDrag(e) {
+          if (!activeDragPair) return;
+          const pair = activeDragPair;
+          const kBounds = getKiteBounds();
+          pair.isDragged = false;
+          pair.kiteVx = clamp(dragVelocityX * 0.42, -160, 160);
+          pair.kiteVy = clamp(dragVelocityY * 0.34, -120, 120);
+          pair.homeX = clamp(pair.kiteX, kBounds.minX, kBounds.maxX);
+          pair.homeY = clamp(pair.kiteY, kBounds.minY, kBounds.maxY);
+          pair.wanderX = pair.homeX;
+          pair.wanderY = pair.homeY;
+          pair.wanderTimer = rand(1.1, 2.2);
+          pair.settleTimer = 1.0;
+
+          if (
+            e &&
+            Number.isInteger(e.pointerId) &&
+            displayCanvas.hasPointerCapture &&
+            displayCanvas.hasPointerCapture(e.pointerId)
+          ) {
+            try {
+              displayCanvas.releasePointerCapture(e.pointerId);
+            } catch (_) {
+              // Ignore release errors from cancelled or synthetic pointers
+            }
+          }
+
+          activeDragPair = null;
+          syncOrderedPairs();
+          const hit = hitTestKite(pointerVX, pointerVY);
+          if (hoveredPair && hoveredPair !== hit) hoveredPair.isHovered = false;
+          hoveredPair = hit;
+          if (hoveredPair) hoveredPair.isHovered = true;
+          updateCursorClass();
+        }
+
+        displayCanvas.addEventListener("pointerup", endDrag);
+        displayCanvas.addEventListener("pointercancel", endDrag);
+        displayCanvas.addEventListener("pointerleave", () => {
+          if (!activeDragPair && hoveredPair) {
+            hoveredPair.isHovered = false;
+            hoveredPair = null;
+            updateCursorClass();
+          }
+        });
+
+        // -------------------------------------------------------------------
+        // 10. Physics Simulation (60fps)
+        // -------------------------------------------------------------------
+        function updateTailChain(nodes, anchorX, anchorY, segLen, wind, kiteVx, kiteVy, phaseOffset, dt) {
+          if (!nodes || !nodes.length) return;
+          nodes[0].x = anchorX;
+          nodes[0].y = anchorY;
+          nodes[0].px = anchorX;
+          nodes[0].py = anchorY;
+
+          const gravity = 148 * spriteScale;
+          const windForceX = -(128 + wind * 140) * spriteScale - kiteVx * 0.45;
+          const flutter = (reducedMotionQuery.matches ? 22 : 68) * spriteScale;
+
+          for (let i = 1; i < nodes.length; i++) {
+            const n = nodes[i];
+            const vx = (n.x - n.px) * 0.87;
+            const vy = (n.y - n.py) * 0.87;
+            n.px = n.x;
+            n.py = n.y;
+
+            const waveY = Math.sin(simTime * 5.8 + phaseOffset - i * 0.68) * flutter;
+            const waveX = Math.cos(simTime * 3.8 + phaseOffset - i * 0.48) * flutter * 0.25;
+            const liftY = -Math.abs(kiteVx) * 0.12 - wind * 26 * spriteScale;
+
+            n.x += vx + (windForceX + waveX) * dt * dt;
+            n.y += vy + (gravity + waveY + liftY - kiteVy * 0.22) * dt * dt;
+          }
+
+          for (let iter = 0; iter < 5; iter++) {
+            nodes[0].x = anchorX;
+            nodes[0].y = anchorY;
+            for (let i = 1; i < nodes.length; i++) {
+              const prev = nodes[i - 1];
+              const curr = nodes[i];
+              const dx = curr.x - prev.x;
+              const dy = curr.y - prev.y;
+              const dist = Math.hypot(dx, dy) || 0.0001;
+              const diff = (dist - segLen) / dist;
+              if (i === 1) {
+                curr.x -= dx * diff;
+                curr.y -= dy * diff;
+              } else {
+                prev.x += dx * diff * 0.25;
+                prev.y += dy * diff * 0.25;
+                curr.x -= dx * diff * 0.75;
+                curr.y -= dy * diff * 0.75;
+              }
+            }
+          }
+        }
+
+        function update(dt) {
+          syncClockAndMode(false);
+          simTime += dt;
+          const wind = getWind(simTime);
+          const motionScale = reducedMotionQuery.matches ? 0.45 : 1;
+
+          // Gentle cloud drift runs in both day and night
+          for (const c of clouds) {
+            c.x += (c.speed + wind * (isNight ? 1.8 : 4.2)) * motionScale * dt;
+            const sprW = cloudSprites[c.spriteIdx].width;
+            if (c.x > vw + sprW * 0.7) {
+              c.x = -sprW * 0.75;
+            }
+          }
+
+          // Skip kid/kite/breeze physics entirely at night to save CPU & battery
+          if (isNight) return;
+
+          const kBounds = getKiteBounds();
+          const pBounds = getKidBounds();
+
+          if (hasDraggedOnce && hintFade > 0) {
+            hintFade = Math.max(0, hintFade - dt * 2.3);
+          }
+
+          for (let i = 0; i < breezeLines.length; i++) {
+            const b = breezeLines[i];
+            b.age += dt;
+            b.x += (b.speed + wind * 24) * motionScale * dt;
+            if (b.age > b.maxAge || b.x - b.length > vw + 36) {
+              breezeLines[i] = createBreezeLine(-rand(42, 84));
+            }
+          }
+
+          for (const pair of pairs) {
+            const p = pair.profile;
+
+            if (pair.blinkDuration > 0) {
+              pair.blinkDuration -= dt;
+            } else {
+              pair.blinkTimer -= dt;
+              if (pair.blinkTimer <= 0) {
+                pair.blinkDuration = 0.13;
+                pair.blinkTimer = rand(2.3, 6.2);
+              }
+            }
+
+            if (pair.isDragged) {
+              const targetX = clamp(pointerVX + dragOffsetX, kBounds.minX, kBounds.maxX);
+              const targetY = clamp(pointerVY + dragOffsetY, kBounds.minY, kBounds.maxY);
+
+              pair.kiteX = damp(pair.kiteX, targetX, 26, dt);
+              pair.kiteY = damp(pair.kiteY, targetY, 26, dt);
+
+              const instVx = (pair.kiteX - lastDragSampleX) / Math.max(dt, 0.008);
+              const instVy = (pair.kiteY - lastDragSampleY) / Math.max(dt, 0.008);
+              dragVelocityX = damp(dragVelocityX, instVx, 16, dt);
+              dragVelocityY = damp(dragVelocityY, instVy, 16, dt);
+              pair.kiteVx = dragVelocityX;
+              pair.kiteVy = dragVelocityY;
+              lastDragSampleX = pair.kiteX;
+              lastDragSampleY = pair.kiteY;
+
+              const dragTilt = clamp(dragVelocityX * 0.0028 + wind * 0.08, -0.78, 0.78);
+              const wobble = Math.sin(simTime * 5.1 + pair.bobPhase) * 0.03;
+              pair.kiteAngle = damp(pair.kiteAngle, dragTilt + wobble, 14, dt);
+            } else {
+              if (pair.settleTimer > 0) {
+                pair.settleTimer -= dt;
+              } else {
+                pair.wanderTimer -= dt;
+                if (pair.wanderTimer <= 0) {
+                  const spreadX = Math.min(vw * 0.14, 82);
+                  const spreadY = Math.min(vh * 0.11, 42);
+                  pair.homeX = clamp(pair.homeX + rand(-spreadX * 0.55, spreadX * 0.55), kBounds.minX, kBounds.maxX);
+                  pair.homeY = clamp(pair.homeY + rand(-spreadY * 0.45, spreadY * 0.45), kBounds.minY, kBounds.maxY);
+                  pair.wanderX = clamp(pair.homeX + rand(-spreadX, spreadX), kBounds.minX, kBounds.maxX);
+                  pair.wanderY = clamp(pair.homeY + rand(-spreadY, spreadY), kBounds.minY, kBounds.maxY);
+                  pair.wanderTimer = rand(2.6, 5.2);
+                }
+              }
+
+              const bobX = Math.sin(simTime * 1.15 + pair.bobPhase) * (7.5 + wind * 5.2) * spriteScale * motionScale;
+              const bobY =
+                Math.sin(simTime * 1.85 + pair.bobPhase * 1.4) * 5.4 * spriteScale * motionScale +
+                Math.cos(simTime * 0.92 + pair.bobPhase) * 2.8 * spriteScale * motionScale;
+
+              const desiredX = clamp(pair.wanderX + bobX, kBounds.minX, kBounds.maxX);
+              const desiredY = clamp(pair.wanderY + bobY, kBounds.minY, kBounds.maxY);
+
+              const pullK = pair.settleTimer > 0 ? 1.8 : 2.4;
+              const ax = (desiredX - pair.kiteX) * pullK;
+              const ay = (desiredY - pair.kiteY) * pullK;
+              pair.kiteVx = (pair.kiteVx + ax * dt) * Math.exp(-2.8 * dt);
+              pair.kiteVy = (pair.kiteVy + ay * dt) * Math.exp(-2.8 * dt);
+
+              pair.kiteX = clamp(pair.kiteX + pair.kiteVx * dt, kBounds.minX, kBounds.maxX);
+              pair.kiteY = clamp(pair.kiteY + pair.kiteVy * dt, kBounds.minY, kBounds.maxY);
+
+              const naturalTilt =
+                0.15 +
+                wind * 0.14 +
+                Math.sin(simTime * 1.65 + pair.bobPhase) * 0.13 +
+                clamp(pair.kiteVx * 0.0024, -0.35, 0.35);
+              pair.kiteAngle = damp(pair.kiteAngle, naturalTilt, 6.5, dt);
+            }
+
+            const leadOffset = (16 + wind * 8) * spriteScale;
+            const targetKidX = clamp(pair.kiteX - leadOffset, pBounds.minX, pBounds.maxX);
+            const dxToTarget = targetKidX - pair.kidX;
+            const absDist = Math.abs(dxToTarget);
+
+            const urgency = clamp((absDist - 6 * spriteScale) / (76 * spriteScale), 0, 1);
+            const maxSpeed = lerp(28, 165, urgency) * spriteScale;
+            const desiredVx = absDist < 3 ? 0 : Math.sign(dxToTarget) * Math.min(absDist * 3.1, maxSpeed);
+
+            const accelLambda = pair.isDragged ? 9.5 : 6.2;
+            pair.kidVx = damp(pair.kidVx, desiredVx, accelLambda, dt);
+            pair.kidX = clamp(pair.kidX + pair.kidVx * dt, pBounds.minX, pBounds.maxX);
+            pair.kidY = getKidGroundY(pair.kidX, p.depthBand);
+
+            const speed = Math.abs(pair.kidVx);
+            if (speed > 10) {
+              pair.facing = pair.kidVx >= 0 ? 1 : -1;
+            } else if (Math.abs(pair.kiteX - pair.kidX) > 18 * spriteScale) {
+              pair.facing = pair.kiteX >= pair.kidX ? 1 : -1;
+            }
+
+            const targetRunBlend = clamp(speed / (125 * spriteScale), 0, 1);
+            pair.runBlend = damp(pair.runBlend, targetRunBlend, 8, dt);
+
+            if (speed > 4) {
+              pair.walkPhase += (2.8 + (speed / Math.max(spriteScale, 0.5)) * 0.08) * dt;
+            } else {
+              pair.walkPhase = damp(pair.walkPhase, Math.round(pair.walkPhase / Math.PI) * Math.PI, 4.5, dt);
+            }
+
+            updateKidHandAnchor(pair);
+
+            const anchors = getKiteWorldAnchors(pair);
+            const segLen = 5.2 * spriteScale;
+            updateTailChain(
+              pair.tailNodes,
+              anchors.tailA.x,
+              anchors.tailA.y,
+              segLen,
+              wind,
+              pair.kiteVx,
+              pair.kiteVy,
+              pair.bobPhase,
+              dt
+            );
+            if (pair.tailNodesB && anchors.tailB) {
+              updateTailChain(
+                pair.tailNodesB,
+                anchors.tailB.x,
+                anchors.tailB.y,
+                segLen * 0.88,
+                wind,
+                pair.kiteVx,
+                pair.kiteVy,
+                pair.bobPhase + 1.4,
+                dt
+              );
+            }
+          }
+        }
+
+        // -------------------------------------------------------------------
+        // 11. Lush 24-Bit Pixel Art Rendering Pipeline
+        // -------------------------------------------------------------------
+        function drawPixelSun() {
+          const sunX = Math.round(vw * 0.83);
+          const sunY = Math.round(vh * 0.165);
+          const sunR = clamp(Math.round(Math.min(vw, vh) * 0.07), 16, 30);
+
+          // 12 delicate two-tone rotating pixel sun rays
+          const rayCount = 12;
+          const rot = simTime * (reducedMotionQuery.matches ? 0.025 : 0.07);
+          for (let i = 0; i < rayCount; i++) {
+            const a = (i / rayCount) * Math.PI * 2 + rot;
+            const r1 = sunR + 4;
+            const r2 = sunR + (i % 2 === 0 ? 12 : 8);
+            const x1 = sunX + Math.cos(a) * r1;
+            const y1 = sunY + Math.sin(a) * r1;
+            const x2 = sunX + Math.cos(a) * r2;
+            const y2 = sunY + Math.sin(a) * r2;
+            drawPixelLine(x1, y1, x2, y2, i % 2 === 0 ? "rgba(255, 245, 178, 0.78)" : "rgba(255, 248, 200, 0.5)");
+          }
+
+          // Multi-ring shaded 24-bit pixel sun disk
+          fillPixelCircle(sunX, sunY, sunR, "#FFC845");
+          fillPixelCircle(sunX, sunY, sunR - 1.6, "#FFE066");
+          fillPixelCircle(sunX - sunR * 0.16, sunY - sunR * 0.16, sunR * 0.74, "#FFF0A3");
+          fillPixelCircle(sunX - sunR * 0.25, sunY - sunR * 0.25, sunR * 0.42, "#FFFDF0");
+        }
+
+        function drawPixelStars() {
+          for (let i = 0; i < stars.length; i++) {
+            const s = stars[i];
+            const sx = Math.round(s.xFrac * vw);
+            const sy = Math.round(s.yFrac * vh);
+            const twinkle = 0.45 + 0.55 * Math.sin(simTime * s.speed + s.phase);
+            if (twinkle < 0.25) continue;
+            ctx.fillStyle = s.color;
+            ctx.globalAlpha = twinkle;
+            ctx.fillRect(sx, sy, 1, 1);
+            if (s.size === 2 && twinkle > 0.72) {
+              ctx.globalAlpha = twinkle * 0.45;
+              ctx.fillRect(sx - 1, sy, 1, 1);
+              ctx.fillRect(sx + 1, sy, 1, 1);
+              ctx.fillRect(sx, sy - 1, 1, 1);
+              ctx.fillRect(sx, sy + 1, 1, 1);
+            }
+          }
+          ctx.globalAlpha = 1;
+        }
+
+        function drawPixelMoon() {
+          const mx = Math.round(vw * 0.83);
+          const my = Math.round(vh * 0.165);
+          const mr = clamp(Math.round(Math.min(vw, vh) * 0.068), 15, 28);
+          // Carve crisp pixel crescent using the sky base gradient color behind the moon
+          const ir = Math.ceil(mr);
+          const cutOffX = mr * 0.46;
+          const cutOffY = -mr * 0.18;
+          const cutR = mr * 0.88;
+          for (let oy = -ir; oy <= ir; oy++) {
+            for (let ox = -ir; ox <= ir; ox++) {
+              const d2 = ox * ox + oy * oy;
+              if (d2 > mr * mr) continue;
+              const cx = ox - cutOffX;
+              const cy = oy - cutOffY;
+              if (cx * cx + cy * cy < cutR * cutR) continue;
+              const rim = d2 > (mr - 2) * (mr - 2);
+              const shade = ox < -mr * 0.35 && oy > mr * 0.2;
+              ctx.fillStyle = rim ? "#FFFCE8" : shade ? "#D4E0F2" : "#F2F5FA";
+              ctx.fillRect(mx + ox, my + oy, 1, 1);
+            }
+          }
+        }
+
+        function drawPixelFireflies() {
+          const motionScale = reducedMotionQuery.matches ? 0.35 : 1;
+          for (let i = 0; i < fireflies.length; i++) {
+            const f = fireflies[i];
+            const fx = Math.round(f.baseX * vw + Math.sin(simTime * f.speedX * motionScale + f.phase) * f.driftX * spriteScale);
+            const fy = Math.round(f.baseY * vh + Math.cos(simTime * f.speedY * motionScale + f.phase * 1.3) * f.driftY * spriteScale);
+            const pulse = 0.5 + 0.5 * Math.sin(simTime * f.pulseSpeed + f.phase);
+            if (pulse < 0.2) continue;
+
+            // Soft glowing pixel halo
+            ctx.fillStyle = f.warm ? "#FFE97A" : "#A6F069";
+            ctx.globalAlpha = pulse * 0.26;
+            ctx.fillRect(fx - 2, fy - 1, 5, 3);
+            ctx.fillRect(fx - 1, fy - 2, 3, 5);
+            ctx.globalAlpha = pulse * 0.55;
+            ctx.fillRect(fx - 1, fy, 3, 1);
+            ctx.fillRect(fx, fy - 1, 1, 3);
+
+            // Bright firefly core pixel
+            ctx.fillStyle = "#FFFCE0";
+            ctx.globalAlpha = pulse;
+            ctx.fillRect(fx, fy, 1, 1);
+          }
+          ctx.globalAlpha = 1;
+        }
+
+        function drawPixelClouds() {
+          const sprites = isNight ? nightCloudSprites : cloudSprites;
+          for (const c of clouds) {
+            const spr = sprites[c.spriteIdx];
+            ctx.drawImage(spr, Math.round(c.x - spr.width * 0.5), Math.round(c.yFrac * vh - spr.height * 0.5));
+          }
+        }
+
+        const BREEZE_CURL_PTS = Object.freeze([
+          Object.freeze([1, -1]),
+          Object.freeze([2, -1]),
+          Object.freeze([3, -2]),
+          Object.freeze([4, -3]),
+          Object.freeze([4, -4]),
+          Object.freeze([3, -5]),
+          Object.freeze([2, -6]),
+          Object.freeze([1, -6]),
+          Object.freeze([0, -5]),
+        ]);
+        const breezeSegPts = [];
+
+        function drawPixelBreezeLines() {
+          for (const b of breezeLines) {
+            const lifeFrac = b.age / b.maxAge;
+            const fade = Math.sin(clamp(lifeFrac, 0, 1) * Math.PI);
+            if (fade < 0.12) continue;
+
+            const baseY = b.yFrac * vh;
+            const startX = Math.round(b.x - b.length);
+            const endX = Math.round(b.x);
+            const span = Math.max(1, endX - startX);
+            const threshold = fade * 16;
+
+            breezeSegPts.length = 0;
+            for (let x = startX; x <= endX; x++) {
+              const t = (x - startX) / span;
+              const edgeFade = Math.sin(t * Math.PI);
+              const y = Math.round(baseY + Math.sin(x * b.freq + b.phase + simTime * 1.4) * b.amp);
+              if (edgeFade * threshold < BAYER4[Math.abs(y) & 3][Math.abs(x) & 3] + 1.5) continue;
+              breezeSegPts.push(x, y);
+            }
+
+            // Batch fillStyle updates: 2 passes total instead of 2 per pixel
+            ctx.fillStyle = "rgba(218, 242, 255, 0.48)";
+            for (let i = 0; i < breezeSegPts.length; i += 2) {
+              ctx.fillRect(breezeSegPts[i], breezeSegPts[i + 1] + 1, 1, 1);
+            }
+            ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+            for (let i = 0; i < breezeSegPts.length; i += 2) {
+              ctx.fillRect(breezeSegPts[i], breezeSegPts[i + 1], 1, 1);
+            }
+
+            if (b.curlEnd && fade > 0.42) {
+              const tipX = endX;
+              const tipY = Math.round(baseY + Math.sin(tipX * b.freq + b.phase + simTime * 1.4) * b.amp);
+              ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+              for (let i = 0; i < BREEZE_CURL_PTS.length; i++) {
+                ctx.fillRect(tipX + BREEZE_CURL_PTS[i][0], tipY + BREEZE_CURL_PTS[i][1], 1, 1);
+              }
+            }
+          }
+        }
+
+        function drawGrassTufts(wind) {
+          for (const g of grassTufts) {
+            const x = Math.round(g.xFrac * vw);
+            const y = Math.round((g.hill === "mid" ? getMidHillY(x) : getFrontHillY(x)) + g.offsetY * vh);
+            const sway = Math.round(Math.sin(simTime * 2.5 + g.phase) * 1.1 + wind * (isNight ? 0.6 : 1.2));
+            const baseCol = isNight ? g.nBase : g.base;
+            const midCol = isNight ? g.nMid : g.mid;
+            const tipCol = isNight ? g.nTip : g.tip;
+
+            rect(x - 2, y, 5, 1, baseCol);
+            drawPixelLine(x - 2, y, x - 3 + sway, y - Math.max(2, g.h - 1), midCol);
+            px(x - 3 + sway, y - Math.max(2, g.h - 1), tipCol);
+
+            drawPixelLine(x, y, x + sway, y - g.h, midCol);
+            px(x + sway, y - g.h, tipCol);
+
+            drawPixelLine(x + 2, y, x + 3 + sway, y - Math.max(2, g.h - 2), midCol);
+            px(x + 3 + sway, y - Math.max(2, g.h - 2), tipCol);
+          }
+        }
+
+        function drawPixelString(pair) {
+          const anchors = getKiteWorldAnchors(pair);
+          const x1 = pair.handX;
+          const y1 = pair.handY;
+          const x2 = anchors.bridle.x;
+          const y2 = anchors.bridle.y;
+
+          const dist = Math.hypot(x2 - x1, y2 - y1);
+          const midX = (x1 + x2) * 0.5;
+          const midY = (y1 + y2) * 0.5;
+          const wind = getWind(simTime);
+          const tension = pair.isDragged ? 0.34 : 1;
+          const sag = clamp(dist * 0.14, 5, 32) * tension;
+          const bow = (5 + wind * 8) * tension * spriteScale;
+
+          const cx = midX + bow - (pair.isDragged ? clamp(pair.kiteVx * 0.05, -12, 12) : 0);
+          const cy = midY + sag;
+
+          const steps = clamp(Math.ceil(dist / 8), 10, 28);
+          let prevX = x1;
+          let prevY = y1;
+          const strColor = pair.isDragged ? "#FFFFFF" : "#F0F8FF";
+          for (let i = 1; i <= steps; i++) {
+            const t = i / steps;
+            const omt = 1 - t;
+            const pxX = omt * omt * x1 + 2 * omt * t * cx + t * t * x2;
+            const pxY = omt * omt * y1 + 2 * omt * t * cy + t * t * y2;
+            drawPixelLine(prevX, prevY + 1, pxX, pxY + 1, "rgba(38, 76, 114, 0.22)", true);
+            drawPixelLine(prevX, prevY, pxX, pxY, strColor);
+            prevX = pxX;
+            prevY = pxY;
+          }
+
+          // Fine bridle lines converging at kite knot
+          drawPixelLine(anchors.bridle.x, anchors.bridle.y, anchors.bridleTop.x, anchors.bridleTop.y, "rgba(255,255,255,0.68)");
+          drawPixelLine(anchors.bridle.x, anchors.bridle.y, anchors.bridleLeft.x, anchors.bridleLeft.y, "rgba(255,255,255,0.62)");
+          drawPixelLine(anchors.bridle.x, anchors.bridle.y, anchors.bridleRight.x, anchors.bridleRight.y, "rgba(255,255,255,0.62)");
+        }
+
+        function drawPixelTail(nodes, style, profile, isSecondary) {
+          if (!nodes || nodes.length < 2) return;
+
+          for (let i = 0; i < nodes.length - 1; i++) {
+            const a = nodes[i];
+            const b = nodes[i + 1];
+            if (style === "ribbons") {
+              const col = isSecondary ? profile.tailColorB : profile.tailColorA;
+              const shad = isSecondary ? profile.tailColorBShad : profile.tailColorAShad;
+              drawPixelLine(a.x, a.y + 1, b.x, b.y + 1, shad);
+              drawPixelLine(a.x, a.y, b.x, b.y, col);
+              drawPixelLine(a.x, a.y - 1, b.x, b.y - 1, "rgba(255,255,255,0.45)", true);
+            } else {
+              drawPixelLine(a.x, a.y + 1, b.x, b.y + 1, "rgba(44, 86, 128, 0.2)", true);
+              drawPixelLine(a.x, a.y, b.x, b.y, "#FFFFFF");
+            }
+          }
+
+          if (style === "bows") {
+            for (let i = 2; i < nodes.length; i += 2) {
+              const curr = nodes[i];
+              const prev = nodes[i - 1];
+              const angle = Math.atan2(curr.y - prev.y, curr.x - prev.x);
+              const cos = Math.cos(angle);
+              const sin = Math.sin(angle);
+              const bx = Math.round(curr.x);
+              const by = Math.round(curr.y);
+              const isA = (i / 2) % 2 === 0;
+              const mainCol = isA ? profile.tailColorA : profile.tailColorB;
+              const shadCol = isA ? profile.tailColorAShad : profile.tailColorBShad;
+
+              // 3-tone crisp rotated pixel bow loops
+              const bowSize = Math.max(2, Math.round((3.4 - i * 0.08) * spriteScale));
+              for (const side of [-1, 1]) {
+                for (let step = 1; step <= bowSize; step++) {
+                  const spread = Math.round(step * 0.65);
+                  for (let w = -spread; w <= spread; w++) {
+                    const lx = side * step;
+                    const ly = w;
+                    const wx = bx + Math.round(lx * cos - ly * sin);
+                    const wy = by + Math.round(lx * sin + ly * cos);
+                    px(wx, wy, w > 0 ? shadCol : mainCol);
+                  }
+                }
+              }
+              px(bx, by, "#FFFFFF");
+            }
+          }
+        }
+
+        // Rich nearest-neighbor 24-bit rasterizer for tilted diamond & delta kites
+        function drawPixelKite(pair) {
+          const p = pair.profile;
+          const anchors = getKiteWorldAnchors(pair);
+          const s = anchors.size;
+
+          drawPixelTail(pair.tailNodes, p.tailStyle, p, false);
+          if (pair.tailNodesB) {
+            drawPixelTail(pair.tailNodesB, p.tailStyle, p, true);
+          }
+
+          const icx = Math.round(pair.kiteX);
+          const icy = Math.round(pair.kiteY);
+          const bound = Math.ceil(s * 1.45) + 3;
+          const cos = Math.cos(-pair.kiteAngle);
+          const sin = Math.sin(-pair.kiteAngle);
+          const showHalo = pair.isHovered || pair.isDragged;
+
+          function sampleLocal(lx, ly) {
+            if (p.kiteShape === "diamond") {
+              const w = s * 0.8;
+              const topH = s * 0.88;
+              const botH = s * 1.16;
+              const vy = ly < 0 ? topH : botH;
+              const d = Math.abs(lx) / w + Math.abs(ly) / vy;
+              if (d > 1.0) return null;
+              // Selective crisp outer seam outline
+              if (d > 0.91) return p.kiteAccent;
+              // Wooden two-tone cross-spars
+              if (Math.abs(lx) < 0.72 || Math.abs(ly) < 0.72) {
+                if (Math.abs(lx) < 1.3 && Math.abs(ly) < 1.3) return p.kiteSparShade;
+                return lx + ly < 0 ? p.kiteSpar : p.kiteSparShade;
+              }
+              // Quartered 3-tone shaded kite panels
+              const isA = (lx < 0 && ly < 0) || (lx >= 0 && ly >= 0);
+              const litBand = ly < -s * 0.16 && d < 0.62;
+              const shadeBand = ly > s * 0.25 || d > 0.78;
+              if (isA) {
+                return litBand ? p.kiteColorALit : shadeBand ? p.kiteColorAShad : p.kiteColorA;
+              } else {
+                return litBand ? p.kiteColorBLit : shadeBand ? p.kiteColorBShad : p.kiteColorB;
+              }
+            } else {
+              // Delta kite with chevron wing trim & shaded center keel
+              const topY = -s * 0.84;
+              const wingY = s * 0.56;
+              const wingX = s * 1.12;
+              if (ly < topY || ly > wingY) return null;
+              const t = (ly - topY) / (wingY - topY);
+              const halfW = t * wingX;
+              if (Math.abs(lx) > halfW) return null;
+
+              const notch = wingY - (1 - Math.abs(lx) / Math.max(wingX, 1)) * s * 0.16;
+              if (ly > notch) return null;
+
+              if (Math.abs(lx) > halfW - 1.25 || ly > notch - 1.15 || ly < topY + 1.15) {
+                return p.kiteAccent;
+              }
+              if (Math.abs(lx) < 0.75) {
+                return lx <= 0 ? p.kiteSpar : p.kiteSparShade;
+              }
+              const inChevron = t > 0.36 && t < 0.67;
+              const litWing = lx > 0 && t < 0.55;
+              const shadWing = lx < -halfW * 0.45 || t > 0.78;
+              if (inChevron) {
+                return litWing ? p.kiteColorBLit : shadWing ? p.kiteColorBShad : p.kiteColorB;
+              }
+              return litWing ? p.kiteColorALit : shadWing ? p.kiteColorAShad : p.kiteColorA;
+            }
+          }
+
+          // Single-pass kite rasterization + reused occupancy mask (eliminates 4x neighbor re-sampling)
+          const side = bound * 2 + 1;
+          const maskNeeded = side * side;
+          const mask = showHalo
+            ? (drawPixelKite._mask && drawPixelKite._mask.length >= maskNeeded
+                ? drawPixelKite._mask
+                : (drawPixelKite._mask = new Uint8Array(maskNeeded)))
+            : null;
+          if (mask) mask.fill(0, 0, maskNeeded);
+
+          let rowBaseLx = -bound * cos - (-bound) * sin;
+          let rowBaseLy = -bound * sin + (-bound) * cos;
+          for (let iy = 0; iy < side; iy++) {
+            const oy = iy - bound;
+            let lx = rowBaseLx;
+            let ly = rowBaseLy;
+            const rowOffset = iy * side;
+            for (let ix = 0; ix < side; ix++) {
+              const col = sampleLocal(lx, ly);
+              if (col) {
+                if (mask) mask[rowOffset + ix] = 1;
+                ctx.fillStyle = col;
+                ctx.fillRect(icx + ix - bound, icy + oy, 1, 1);
+              }
+              lx += cos;
+              ly += sin;
+            }
+            rowBaseLx -= sin;
+            rowBaseLy += cos;
+          }
+
+          if (mask) {
+            ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+            for (let iy = 1; iy < side - 1; iy++) {
+              const ro = iy * side;
+              for (let ix = 1; ix < side - 1; ix++) {
+                if (mask[ro + ix]) continue;
+                if (mask[ro + ix + 1] || mask[ro + ix - 1] || mask[ro + side + ix] || mask[ro - side + ix]) {
+                  ctx.fillRect(icx + ix - bound, icy + iy - bound, 1, 1);
+                }
+              }
+            }
+          }
+
+          // Crisp twin specular gleam pixels near upper-right facet
+          const gx = icx + Math.round(3 * Math.cos(pair.kiteAngle) + 5 * Math.sin(pair.kiteAngle));
+          const gy = icy + Math.round(3 * Math.sin(pair.kiteAngle) - 5 * Math.cos(pair.kiteAngle));
+          px(gx, gy, "#FFFFFF");
+          px(gx - 1, gy + 1, "rgba(255, 255, 255, 0.75)");
+        }
+
+        // Lush 24-bit 3-tone shaded pixel kid (~20px wide × ~40px tall at scale 1)
+        function drawPixelKid(pair) {
+          const p = pair.profile;
+          const ks = spriteScale;
+          const sc = (v) => Math.round(v * ks);
+          const x = Math.round(pair.kidX);
+          const y = Math.round(pair.kidY);
+          const moving = Math.abs(pair.kidVx) > 4;
+          const stride = Math.sin(pair.walkPhase);
+          const oppStride = Math.sin(pair.walkPhase + Math.PI);
+          const bounce = moving ? Math.round(Math.abs(stride) * (1.2 + pair.runBlend * 2.2)) : 0;
+          const leanX = Math.round(clamp(pair.kidVx / (125 * ks), -1, 1) * 2 * ks);
+          const reachRight = pair.kiteX >= pair.kidX ? 1 : -1;
+
+          // Soft dithered grounded shadow
+          fillPixelEllipse(x, y + 1, sc(9 + pair.runBlend * 2), sc(2.6), "rgba(18, 56, 22, 0.36)", true);
+
+          const baseY = y - bounce;
+          const torsoY = baseY - sc(21 + p.tallOffset);
+          const hr = Math.max(5.2, 6.8 * ks);
+          const headY = torsoY - Math.round(hr) - 1;
+
+          // Helper for shaded rounded leg & detailed sneaker
+          function drawLeg(swing, isBack) {
+            const hipX = x + sc(isBack ? -2.5 : 2.5);
+            const hipY = baseY - sc(10);
+            const footShift = Math.round(swing * (3 + pair.runBlend * 5.2) * ks);
+            const liftY = moving
+              ? Math.round(Math.max(0, -Math.cos(pair.walkPhase + (isBack ? Math.PI : 0))) * (1.2 + pair.runBlend * 3.0) * ks)
+              : 0;
+            const fx = hipX + footShift;
+            const fy = baseY - liftY;
+            const legCol = isBack ? p.skinShade : p.skin;
+
+            // Thick articulated pixel leg
+            const thick = Math.max(2, sc(3.4));
+            const midX = Math.round((hipX + fx) * 0.5 + pair.facing * ks);
+            const midY = Math.round((hipY + fy) * 0.5);
+            drawPixelLine(hipX, hipY, midX, midY, legCol);
+            drawPixelLine(hipX + 1, hipY, midX + 1, midY, isBack ? p.skinShade : p.skinLit);
+            drawPixelLine(midX, midY, fx, fy - sc(2), legCol);
+            drawPixelLine(midX + 1, midY, fx + 1, fy - sc(2), isBack ? p.skinShade : p.skinLit);
+            if (thick >= 3) {
+              drawPixelLine(hipX - 1, hipY, midX - 1, midY, p.skinShade);
+              drawPixelLine(midX - 1, midY, fx - 1, fy - sc(2), p.skinShade);
+            }
+
+            // Sneaker with lit top, rubber sole & accent
+            const shoeW = Math.max(4, sc(5.5));
+            const shoeH = Math.max(2, sc(3));
+            const sx = fx + (pair.facing > 0 ? -1 : -shoeW + 2);
+            rect(sx - 1, fy - shoeH, shoeW + 2, shoeH + 1, p.outline);
+            rect(sx, fy - shoeH + 1, shoeW, shoeH - 1, p.shoe);
+            rect(sx + (pair.facing > 0 ? 1 : 0), fy - shoeH + 1, Math.max(2, shoeW - 2), 1, p.shoeLit);
+            rect(sx, fy, shoeW, 1, "#FFFFFF");
+          }
+
+          // Back leg
+          drawLeg(oppStride, true);
+
+          // Swinging free arm
+          const shBackX = x + leanX - reachRight * sc(5);
+          const shBackY = torsoY + sc(2);
+          const armSwing = Math.round(oppStride * (3 + pair.runBlend * 4.5) * ks);
+          const handBackX = shBackX - reachRight * sc(2.5) + armSwing;
+          const handBackY = shBackY + sc(7.5) - Math.round(Math.abs(armSwing) * 0.25);
+          drawPixelLine(shBackX, shBackY, handBackX, handBackY, p.shirtShade);
+          drawPixelLine(shBackX + 1, shBackY, handBackX + 1, handBackY, p.shirt);
+          fillPixelCircle(handBackX, handBackY, Math.max(1.2, 1.8 * ks), p.skinShade);
+
+          // Front leg
+          drawLeg(stride, false);
+
+          // ---- Shorts / Pants (with 3-tone shading) ----
+          const shortW = Math.max(8, sc(11));
+          const shortH = Math.max(4, sc(6));
+          const sx = x + Math.round(leanX * 0.5) - Math.floor(shortW / 2);
+          const sy = baseY - sc(13);
+          rect(sx - 1, sy, shortW + 2, shortH + 1, p.outline);
+          rect(sx, sy, shortW, shortH, p.bottom);
+          rect(sx, sy + shortH - 2, shortW, 2, p.bottomShade);
+          px(sx + Math.floor(shortW / 2), sy + shortH - 1, p.outline);
+
+          // ---- Shirt / Hoodie Torso (3-tone shaded + trim) ----
+          const tW = Math.max(9, sc(12));
+          const tH = Math.max(7, sc(10 + p.tallOffset));
+          const tx = x + leanX - Math.floor(tW / 2);
+          rect(tx - 1, torsoY - 1, tW + 2, tH + 1, p.outline);
+          rect(tx, torsoY, tW, tH, p.shirt);
+          // Sunlit right-top edge highlight
+          rect(tx + 1, torsoY, tW - 1, 2, p.shirtLit);
+          rect(tx + tW - 2, torsoY + 1, 2, tH - 2, p.shirtLit);
+          // Soft underside shadow fold
+          rect(tx, torsoY + tH - 2, tW, 2, p.shirtShade);
+          rect(tx, torsoY + 1, 2, tH - 2, p.shirtShade);
+          // Cheerful chest stripe trim
+          rect(tx, torsoY + Math.floor(tH * 0.48), tW, Math.max(1, sc(2)), p.shirtTrim);
+
+          // ---- Raised Kite-Holding Arm & Detailed Wooden Spool ----
+          const shFrontX = x + leanX + reachRight * Math.floor(tW / 2);
+          const shFrontY = torsoY + sc(2);
+          const handX = x + leanX + Math.round(reachRight * 10 * ks);
+          const handY = torsoY + Math.round((pair.runBlend > 0.5 ? -3 : -1) * ks);
+          drawPixelLine(shFrontX, shFrontY + 1, handX, handY + 1, p.shirtShade);
+          drawPixelLine(shFrontX, shFrontY, handX, handY, p.shirt);
+          drawPixelLine(shFrontX, shFrontY - 1, handX, handY - 1, p.shirtLit);
+
+          // Wooden spool wrapped with cream kite string
+          rect(handX - 2, handY - 2, 5, 4, "#8F5A2E");
+          rect(handX - 1, handY - 2, 3, 4, "#FFF5DB");
+          rect(handX - 1, handY + 1, 3, 1, "#E6D2AC");
+          // Hand gripping spool
+          fillPixelCircle(handX, handY, Math.max(1.4, 2 * ks), p.skin);
+
+          // ---- Head, Neck Bridge & Sculpted 3-Tone Hair ----
+          const hx = x + leanX;
+          const hy = headY;
+          const neckW = Math.max(3, sc(4));
+          const neckX = hx - Math.floor(neckW / 2);
+          rect(neckX - 1, torsoY - 2, neckW + 2, 3, p.outline);
+          rect(neckX, torsoY - 2, neckW, 3, p.skinShade);
+
+          // Bouncing ponytail behind head
+          if (p.hairStyle === "ponytail") {
+            const ptSway = Math.round(Math.sin(pair.walkPhase * 1.1) * (1.2 + pair.runBlend * 2.2) * ks);
+            const pxBase = hx - pair.facing * Math.round(hr + 2);
+            const pyBase = hy + sc(3) + ptSway;
+            fillPixelEllipse(pxBase, pyBase, sc(4.4), sc(2.8), p.outline);
+            fillPixelEllipse(pxBase, pyBase, sc(3.5), sc(2), p.hair);
+            px(pxBase + pair.facing, pyBase - 1, p.hairHighlight);
+            // Cute hair tie matching kite!
+            px(hx - pair.facing * Math.round(hr - 1), hy + sc(2), p.shirt);
+          }
+
+          // Curly puff halo behind head
+          if (p.hairStyle === "curly") {
+            const puffs = [
+              [-5, -3, 3.6],
+              [5, -3, 3.6],
+              [-2.5, -6, 3.8],
+              [2.5, -6, 3.8],
+              [0, -7, 3.6],
+              [-6.5, 0, 2.8],
+              [6.5, 0, 2.8],
+            ];
+            for (const [ox, oy, r] of puffs) {
+              fillPixelCircle(hx + sc(ox), hy + sc(oy), sc(r) + 0.6, p.outline);
+            }
+            for (const [ox, oy, r] of puffs) {
+              fillPixelCircle(hx + sc(ox), hy + sc(oy), sc(r), p.hair);
+            }
+            px(hx - sc(2), hy - sc(7), p.hairHighlight);
+            px(hx + sc(2), hy - sc(7), p.hairHighlight);
+            px(hx + sc(5), hy - sc(4), p.hairHighlight);
+          }
+
+          // Head outline & 3-tone soft face sphere
+          fillPixelCircle(hx, hy, hr + 0.9, p.outline);
+          fillPixelCircle(hx, hy, hr, p.skin);
+          // Warm sunlit top-right cheek plane
+          fillPixelEllipse(hx + 1.5 * ks, hy - 1.5 * ks, hr * 0.55, hr * 0.45, p.skinLit);
+          // Subtle jaw shadow on opposite side
+          px(hx - Math.round(hr - 2), hy + sc(2), p.skinShade);
+          px(hx - Math.round(hr - 3), hy + sc(3.5), p.skinShade);
+
+          // Rosy cheeks
+          rect(hx - sc(4), hy + sc(2), Math.max(1, sc(2)), 1, p.cheek);
+          rect(hx + sc(3), hy + sc(2), Math.max(1, sc(2)), 1, p.cheek);
+
+          // Expressive eyes gazing upward toward the kite (with tiny white glint!)
+          const lookX = pair.kiteX >= pair.kidX ? 1 : 0;
+          const eyeY = hy - sc(0.2);
+          if (pair.blinkDuration > 0) {
+            rect(hx - sc(3) + lookX, eyeY + 1, Math.max(2, sc(2)), 1, p.outline);
+            rect(hx + sc(1.5) + lookX, eyeY + 1, Math.max(2, sc(2)), 1, p.outline);
+          } else {
+            rect(hx - sc(3) + lookX, eyeY, Math.max(1, sc(1.6)), Math.max(2, sc(2)), p.outline);
+            rect(hx + sc(1.8) + lookX, eyeY, Math.max(1, sc(1.6)), Math.max(2, sc(2)), p.outline);
+            px(hx - sc(3) + lookX, eyeY, "#FFFFFF");
+            px(hx + sc(1.8) + lookX, eyeY, "#FFFFFF");
+          }
+
+          // Cheerful smile (opens joyfully when running!)
+          if (pair.runBlend > 0.5) {
+            rect(hx - 1, hy + sc(2.6), 3, 2, "#D95D5D");
+            px(hx - 1, hy + sc(2.6), p.outline);
+            px(hx + 1, hy + sc(2.6), p.outline);
+            px(hx, hy + sc(4), p.outline);
+          } else {
+            px(hx - 1, hy + sc(2.8), "#8A4A3A");
+            px(hx, hy + sc(3.2), "#8A4A3A");
+            px(hx + 1, hy + sc(2.8), "#8A4A3A");
+          }
+
+          // Sculpted top hair / cap
+          if (p.hairStyle === "cap") {
+            fillPixelEllipse(hx, hy - sc(3.6), hr * 0.96, sc(4.4), p.shirt);
+            rect(hx - Math.round(hr), hy - sc(3), Math.round(hr * 2) + 1, sc(2), p.shirtShade);
+            rect(hx - sc(2), hy - sc(6.5), sc(4), sc(2), p.shirtLit);
+            // Cap brim pointing facing direction
+            const bx = pair.facing > 0 ? hx - 1 : hx - Math.round(hr * 1.45);
+            rect(bx, hy - sc(2), Math.round(hr * 1.5), Math.max(2, sc(2)), p.kiteAccent);
+          } else if (p.hairStyle === "short" || p.hairStyle === "ponytail") {
+            fillPixelEllipse(hx, hy - sc(4), hr * 0.98, sc(4.2), p.hair);
+            rect(hx - Math.round(hr * 0.9), hy - sc(3.5), Math.round(hr * 1.8), sc(2.2), p.hair);
+            rect(hx - sc(2), hy - sc(6.8), sc(4), 1, p.hairHighlight);
+            px(hx - Math.round(hr * 0.7), hy - sc(2.2), p.hairShade);
+          } else if (p.hairStyle === "tousled") {
+            fillPixelEllipse(hx, hy - sc(3.8), hr * 0.98, sc(4.2), p.hair);
+            // Playful tousled spikes
+            rect(hx - sc(2), hy - sc(8.5), sc(3), sc(2.5), p.hair);
+            rect(hx + sc(2), hy - sc(7.6), sc(2.5), sc(2.5), p.hairHighlight);
+            rect(hx - sc(5), hy - sc(6.5), sc(2.5), sc(2.2), p.hair);
+            px(hx - sc(1), hy - sc(8), p.hairHighlight);
+          }
+        }
+
+        function drawBottomBar() {
+          const padX = 8;
+          const stacked = vw < creditCanvas.width + clockCanvas.width + padX * 3 + 12;
+
+          if (stacked) {
+            const cx = Math.round((vw - creditCanvas.width) * 0.5);
+            const tx = Math.round((vw - clockCanvas.width) * 0.5);
+            ctx.drawImage(creditCanvas, cx, vh - 11);
+            ctx.drawImage(clockCanvas, tx, vh - 21);
+            if (!isNight) {
+              const hx = Math.round((vw - hintCanvas.width) * 0.5);
+              drawBitmapHint(HINT_TEXT, hx, vh - 33, hintFade);
+            }
+          } else {
+            ctx.drawImage(creditCanvas, padX, vh - 12);
+            ctx.drawImage(clockCanvas, vw - clockCanvas.width - padX, vh - 12);
+            if (!isNight) {
+              drawBitmapHint(HINT_TEXT, padX, vh - 24, hintFade);
+            }
+          }
+        }
+
+        function render() {
+          // 1. Cached 24-bit sky (sunny day or starry midnight blue)
+          ctx.drawImage(skyCanvas, 0, 0);
+
+          if (isNight) {
+            // Night: twinkling stars, crescent moon, calm moonlit clouds, empty meadow & fireflies
+            drawPixelStars();
+            drawPixelMoon();
+            drawPixelClouds();
+            ctx.drawImage(hillsCanvas, 0, 0);
+            drawGrassTufts(getWind(simTime));
+            drawPixelFireflies();
+          } else {
+            // Day: radiant sun, fluffy clouds, breeze curls, rolling meadow, kids & kites
+            drawPixelSun();
+            drawPixelClouds();
+            drawPixelBreezeLines();
+            ctx.drawImage(hillsCanvas, 0, 0);
+            drawGrassTufts(getWind(simTime));
+
+            const ordered = getSortedPairsForDraw();
+            for (const pair of ordered) {
+              drawPixelString(pair);
+            }
+            for (const pair of ordered) {
+              drawPixelKid(pair);
+            }
+            for (const pair of ordered) {
+              drawPixelKite(pair);
+            }
+          }
+
+          // Bottom developer credit + live 12-hour clock (+ daytime drag hint)
+          drawBottomBar();
+
+          // Crisp nearest-neighbor upscale to full viewport
+          displayCtx.imageSmoothingEnabled = false;
+          displayCtx.drawImage(bufCanvas, 0, 0, vw, vh, 0, 0, displayCanvas.width, displayCanvas.height);
+        }
+
+        // -------------------------------------------------------------------
+        // 12. Main 60fps Loop (Pauses cleanly when tab is hidden)
+        // -------------------------------------------------------------------
+        let rafId = 0;
+        let resizeRafId = 0;
+
+        function scheduleResize() {
+          if (resizeRafId) return;
+          resizeRafId = requestAnimationFrame(() => {
+            resizeRafId = 0;
+            resize();
+          });
+        }
+
+        function frame(now) {
+          if (document.hidden) {
+            rafId = 0;
+            return;
+          }
+          const dt = Math.min(Math.max((now - lastFrameTime) / 1000, 0.001), 0.05);
+          lastFrameTime = now;
+
+          update(dt);
+          render();
+          rafId = requestAnimationFrame(frame);
+        }
+
+        function handleVisibilityChange() {
+          if (document.hidden) {
+            if (rafId) {
+              cancelAnimationFrame(rafId);
+              rafId = 0;
+            }
+          } else if (!rafId) {
+            lastFrameTime = performance.now();
+            rafId = requestAnimationFrame(frame);
+          }
+        }
+
+        resize();
+        initEnvironment();
+        initPairs();
+        syncClockAndMode(true);
+        window.addEventListener("resize", scheduleResize, { passive: true });
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+        rafId = requestAnimationFrame(frame);
+      })();
+    </script>
+  </body>
+</html>
