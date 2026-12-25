@@ -1,0 +1,17 @@
+Copyright (c) 2026 Sasanka Rajapaksha
+All rights reserved.
+
+Five Kites — Interactive Meadow
+
+This software and associated source code, pixel art, animations, and
+documentation (the "Work") are the exclusive property of Sasanka Rajapaksha.
+
+No permission is granted to any person obtaining a copy of this Work to copy,
+modify, merge, publish, distribute, sublicense, sell, or otherwise use the
+Work, in whole or in part, without prior written permission from the copyright
+holder.
+
+You may view and interact with the Work as publicly hosted by the copyright
+holder. Any unauthorized copying, republication, or claim of authorship is
+prohibited and may be subject to copyright takedown notices (including DMCA
+requests) and legal remedies.
